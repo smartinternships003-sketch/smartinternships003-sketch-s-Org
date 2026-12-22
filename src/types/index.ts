@@ -50,6 +50,9 @@ export interface Profile {
   // Mentor fields
   companyId?: string;
   companyBranchId?: string;
+  companyNameInput?: string;
+  businessType?: string;
+  companyAddressInput?: string;
   jobTitle?: string;
   adminReviewNote?: string;
   createdAt: string;
@@ -60,12 +63,48 @@ export interface CompanyBranch {
   companyId: string;
   companyName: string;
   branchName: string;
+  businessType?: string;
   address: string;
   province: string;
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
   geofenceRadiusM: number;
   phone: string;
+  approvalStatus: 'pending' | 'approved' | 'rejected';
+  reviewNote?: string;
+  locationVerified: boolean;
+  locationUpdatedAt?: string;
+  locationUpdatedBy?: string;
+  createdBy?: string;
+}
+
+export interface CompanyJoinRequest {
+  id: string;
+  requesterId: string;
+  companyId: string;
+  companyBranchId: string;
+  jobTitle?: string;
+  note?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewNote?: string;
+  createdAt: string;
+}
+
+export interface CompanyLocationHistoryItem {
+  id: string;
+  companyId: string;
+  branchId: string;
+  oldLatitude?: number | null;
+  oldLongitude?: number | null;
+  oldAddress?: string;
+  oldRadiusM?: number | null;
+  newLatitude?: number | null;
+  newLongitude?: number | null;
+  newAddress?: string;
+  newRadiusM?: number | null;
+  changedBy?: string;
+  note?: string;
+  createdAt: string;
 }
 
 export interface TeacherMatch {
@@ -141,20 +180,30 @@ export interface AttendanceRecord {
   studentId: string;
   mentorMatchId: string;
   roundId: string;
+  companyBranchId?: string;
   workDate: string;
   shiftType: ShiftType;
   checkInAt?: string;
   checkOutAt?: string;
   checkInLat?: number;
   checkInLng?: number;
+  checkInAccuracyM?: number;
   checkOutLat?: number;
   checkOutLng?: number;
+  checkOutAccuracyM?: number;
+  companyLat?: number;
+  companyLng?: number;
+  allowedRadiusM?: number;
   distanceM?: number;
+  isWithinGeofence?: boolean;
+  locationWarning?: string;
   isOffsite: boolean;
   offsiteReason?: string;
+  proofPath?: string;
   breakMinutes: number;
   netHours: number;
-  status: 'present' | 'late' | 'offsite_pending' | 'correction_pending' | 'leave';
+  status: 'present' | 'late' | 'offsite_pending' | 'correction_pending' | 'absent' | 'holiday' | 'leave';
+  approvalStatus?: 'approved' | 'pending' | 'rejected';
   mentorNote?: string;
 }
 

@@ -36,6 +36,7 @@ const MIGRATION_FILES = [
   'supabase/migrations/0007_profile_uuid_safety.sql',
   'supabase/migrations/0008_tickets_and_admin_permissions.sql',
   'supabase/migrations/0009_sync_email_verified_and_report_alerts.sql',
+  'supabase/migrations/0010_study_group_company_geo_attendance_tickets.sql',
 ];
 
 class ErrorBoundary extends React.Component<

@@ -10,6 +10,10 @@ import {
   Lock,
   ArrowLeftRight,
   Settings,
+  MapPin,
+  ShieldCheck,
+  ExternalLink,
+  X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -20,16 +24,20 @@ import {
   formatThaiDate,
 } from '../data/constants';
 import { exportJsonBackup, parseSpreadsheetFile } from '../lib/exportUtils';
-import { PageHeader, StatusText, VerifiedBadge } from '../components/ui/Common';
+import { Modal, PageHeader, StatusText, VerifiedBadge } from '../components/ui/Common';
+import { LocationPickerMap, type LatLngValue } from '../components/maps/LocationPickerMap';
 import { AdminTicketsTab } from '../components/admin/AdminTicketsTab';
 import { AdminManagementTab } from '../components/admin/AdminManagementTab';
-import type { DepartmentName, StudyLevel, UserRole } from '../types';
+import type { CompanyBranch, DepartmentName, StudyLevel, UserRole } from '../types';
 
 export function AdminPage() {
   const {
     currentUser,
     profiles,
     branches,
+    companyJoinRequests,
+    getProfileById,
+    getBranchById,
     rounds,
     studyGroups,
     centralSettings,
@@ -37,6 +45,9 @@ export function AdminPage() {
     auditLogs,
     adminUpdateUserStatus,
     adminAddBranch,
+    updateCompanyBranchLocation,
+    adminReviewCompanyBranch,
+    adminReviewCompanyJoinRequest,
     adminAddRound,
     adminCloseRound,
     adminAddStudyGroup,
@@ -48,8 +59,7 @@ export function AdminPage() {
     adminImportUsers,
     canAccessAdminPanel,
     hasAdminPerm,
-    tickets,
-    confidentialReports,
+    pendingAdminTicketCount,
     toast,
   } = useApp();
 
@@ -94,9 +104,16 @@ export function AdminPage() {
   const [branchAddr, setBranchAddr] = useState('');
   const [branchProvince, setBranchProvince] = useState('');
   const [branchPhone, setBranchPhone] = useState('');
-  const [branchLat, setBranchLat] = useState('');
-  const [branchLng, setBranchLng] = useState('');
-  const [branchRadius, setBranchRadius] = useState(String(centralSettings.defaultGeofenceRadiusM));
+  const [branchCoords, setBranchCoords] = useState<LatLngValue | null>(null);
+  const [branchRadius, setBranchRadius] = useState<number>(centralSettings.defaultGeofenceRadiusM || 100);
+
+  // Edit pin modal for existing branch
+  const [editingBranch, setEditingBranch] = useState<CompanyBranch | null>(null);
+  const [editPinCoords, setEditPinCoords] = useState<LatLngValue | null>(null);
+  const [editPinRadius, setEditPinRadius] = useState<number>(100);
+  const [savingPin, setSavingPin] = useState(false);
+  const [reviewingBranchId, setReviewingBranchId] = useState<string | null>(null);
+  const [reviewingJoinId, setReviewingJoinId] = useState<string | null>(null);
 
   // Round form
   const [roundName, setRoundName] = useState('');
@@ -123,13 +140,12 @@ export function AdminPage() {
     currentUser?.role === 'admin' ||
     Boolean(currentUser?.isSuperAdmin);
 
-  const activeTicketBadgeCount =
-    tickets.filter((t) => t.status === 'pending' || t.status === 'reopened').length +
-    confidentialReports.filter((r) => r.status === 'open' || r.status === 'reviewing').length;
+  const pendingJoinCount = companyJoinRequests.filter((r) => r.status === 'pending').length;
+  const pendingBranchCount = branches.filter((b) => b.approvalStatus === 'pending').length;
 
   const allowedTabs: Array<{ k: AdminTabKey; l: string }> = [
     ...(canViewTicketsTab
-      ? [{ k: 'tickets' as AdminTabKey, l: `เรื่องร้องเรียน (${activeTicketBadgeCount})` }]
+      ? [{ k: 'tickets' as AdminTabKey, l: `เรื่องร้องเรียน (${pendingAdminTicketCount})` }]
       : []),
     ...(hasAdminPerm('manage_admins')
       ? [{ k: 'admins' as AdminTabKey, l: 'จัดการผู้ดูแลระบบ' }]
@@ -138,7 +154,10 @@ export function AdminPage() {
       ? [{ k: 'users' as AdminTabKey, l: 'ผู้ใช้งาน & อนุมัติ' }]
       : []),
     ...(hasAdminPerm('manage_companies')
-      ? [{ k: 'companies' as AdminTabKey, l: 'สถานประกอบการ & สาขา' }]
+      ? [{
+          k: 'companies' as AdminTabKey,
+          l: `สถานประกอบการ & สาขา${pendingBranchCount + pendingJoinCount > 0 ? ` (${pendingBranchCount + pendingJoinCount})` : ''}`,
+        }]
       : []),
     ...(hasAdminPerm('manage_students') || hasAdminPerm('manage_rounds')
       ? [{ k: 'groups' as AdminTabKey, l: 'กลุ่มเรียน & ปีการศึกษา' }]
@@ -303,7 +322,7 @@ export function AdminPage() {
                   <th className="py-3 px-4 w-10"></th>
                   <th className="py-3 px-4 font-semibold">ชื่อ–นามสกุล</th>
                   <th className="py-3 px-4 font-semibold">บทบาท</th>
-                  <th className="py-3 px-4 font-semibold">สาขาวิชา / ระดับ</th>
+                  <th className="py-3 px-4 font-semibold">สาขาวิชา / ระดับ / กลุ่มเรียน</th>
                   <th className="py-3 px-4 font-semibold text-right">โปรไฟล์</th>
                   <th className="py-3 px-4 font-semibold">สถานะ</th>
                 </tr>
@@ -334,7 +353,9 @@ export function AdminPage() {
                       </td>
                       <td className="py-3 px-4 text-xs">{ROLE_SHORT_LABELS[p.role]}</td>
                       <td className="py-3 px-4 text-xs text-[#5B677D]">
-                        {p.department ? `${p.department}${p.studyLevel ? ` · ${p.studyLevel}` : ''}` : '—'}
+                        {p.department
+                          ? `${p.department}${p.studyLevel ? ` · ${p.studyLevel}` : ''}${p.studyGroup ? ` · ${p.studyGroup}` : ''}`
+                          : p.studyGroup || '—'}
                       </td>
                       <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">{p.profileCompletion}%</td>
                       <td className="py-3 px-4">
@@ -364,76 +385,305 @@ export function AdminPage() {
 
       {/* COMPANIES & DEPARTMENTS */}
       {activeTab === 'companies' && hasAdminPerm('manage_companies') && (
-        <div className="grid lg:grid-cols-2 gap-6">
-          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-4">
-            <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
-              <Building2 size={18} className="text-[#2563EB]" /> เพิ่มสถานประกอบการ / สาขาใหม่
-            </h2>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                await adminAddBranch({
-                  companyName: compName.trim(),
-                  branchName: branchName.trim(),
-                  address: branchAddr.trim(),
-                  province: branchProvince.trim(),
-                  latitude: branchLat.trim() ? Number(branchLat) : 0,
-                  longitude: branchLng.trim() ? Number(branchLng) : 0,
-                  geofenceRadiusM: Number(branchRadius) || centralSettings.defaultGeofenceRadiusM,
-                  phone: branchPhone.trim(),
-                });
-                setCompName('');
-                setBranchName('');
-                setBranchAddr('');
-                setBranchProvince('');
-                setBranchPhone('');
-                setBranchLat('');
-                setBranchLng('');
-              }}
-              className="space-y-3"
-            >
-              <input required value={compName} onChange={(e) => setCompName(e.target.value)} placeholder="ชื่อบริษัท / องค์กร" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
-              <input required value={branchName} onChange={(e) => setBranchName(e.target.value)} placeholder="ชื่อสาขา" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
-              <input required value={branchAddr} onChange={(e) => setBranchAddr(e.target.value)} placeholder="ที่อยู่สาขา" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
-              <div className="grid grid-cols-2 gap-3">
-                <input required value={branchProvince} onChange={(e) => setBranchProvince(e.target.value)} placeholder="จังหวัด" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
-                <input value={branchPhone} onChange={(e) => setBranchPhone(e.target.value)} placeholder="เบอร์ติดต่อ" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+        <div className="space-y-6">
+          {/* Pending Mentor Join Requests Queue */}
+          {companyJoinRequests.length > 0 && (
+            <div className="bg-white rounded-xl border border-[#BFDBFE] overflow-hidden">
+              <div className="px-5 py-3.5 bg-[#EFF6FF]/60 border-b border-[#BFDBFE] flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#1E40AF]">
+                  คำขอเข้าร่วมสถานประกอบการจากพี่เลี้ยง ({pendingJoinCount} รอพิจารณา)
+                </h2>
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                <input type="number" step="any" value={branchLat} onChange={(e) => setBranchLat(e.target.value)} placeholder="ละติจูด (ถ้ามี)" className="w-full px-3 py-2 text-xs rounded-lg border border-[#E6EAF2] tabular-nums" />
-                <input type="number" step="any" value={branchLng} onChange={(e) => setBranchLng(e.target.value)} placeholder="ลองจิจูด (ถ้ามี)" className="w-full px-3 py-2 text-xs rounded-lg border border-[#E6EAF2] tabular-nums" />
-                <input type="number" min={50} max={2000} value={branchRadius} onChange={(e) => setBranchRadius(e.target.value)} placeholder="รัศมี (ม.)" className="w-full px-3 py-2 text-xs rounded-lg border border-[#E6EAF2] tabular-nums" />
+              <div className="divide-y divide-[#E6EAF2]">
+                {companyJoinRequests.map((req) => {
+                  const mentorProfile = getProfileById(req.requesterId);
+                  const branchInfo = getBranchById(req.companyBranchId);
+                  return (
+                  <div key={req.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-0.5 text-xs">
+                      <p className="font-semibold text-[#172033]">
+                        {mentorProfile?.fullName || mentorProfile?.email || 'พี่เลี้ยง'} →{' '}
+                        {branchInfo ? `${branchInfo.companyName} (${branchInfo.branchName})` : req.companyBranchId}
+                      </p>
+                      <p className="text-[#5B677D]">
+                        {req.jobTitle ? `ตำแหน่ง: ${req.jobTitle} · ` : ''}
+                        {req.note || 'ไม่มีหมายเหตุ'} · {formatThaiDate(req.createdAt)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {req.status === 'pending' ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={reviewingJoinId === req.id}
+                            onClick={async () => {
+                              setReviewingJoinId(req.id);
+                              try {
+                                await adminReviewCompanyJoinRequest({
+                                  requestId: req.id,
+                                  status: 'approved',
+                                  note: 'อนุมัติคำขอเข้าร่วมสาขา',
+                                });
+                              } finally {
+                                setReviewingJoinId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#059669] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            <Check size={13} /> อนุมัติ
+                          </button>
+                          <button
+                            type="button"
+                            disabled={reviewingJoinId === req.id}
+                            onClick={async () => {
+                              setReviewingJoinId(req.id);
+                              try {
+                                await adminReviewCompanyJoinRequest({
+                                  requestId: req.id,
+                                  status: 'rejected',
+                                  note: 'ข้อมูลไม่ตรงกับสถานประกอบการ',
+                                });
+                              } finally {
+                                setReviewingJoinId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#FECACA] text-[#B91C1C] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            <X size={13} /> ปฏิเสธ
+                          </button>
+                        </>
+                      ) : (
+                        <StatusText
+                          tone={req.status === 'approved' ? 'green' : 'red'}
+                          label={req.status === 'approved' ? 'อนุมัติแล้ว' : 'ปฏิเสธแล้ว'}
+                        />
+                      )}
+                    </div>
+                  </div>
+                  );
+                })}
               </div>
-              <button type="submit" className="w-full py-2 rounded-lg bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer">
-                <Plus size={14} /> บันทึกสถานประกอบการ
-              </button>
-            </form>
+            </div>
+          )}
 
-            <div className="pt-4 border-t border-[#E6EAF2]">
-              <h3 className="text-sm font-semibold text-[#172033] mb-2">7 สาขาวิชาของวิทยาลัยพณิชยการอินทราชัย</h3>
-              <ul className="space-y-1 text-xs text-[#334155]">
-                {DEPARTMENTS.map((d, idx) => (
-                  <li key={d}>{idx + 1}. {d}</li>
-                ))}
-              </ul>
+          <div className="grid lg:grid-cols-2 gap-6">
+            <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-4">
+              <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
+                <Building2 size={18} className="text-[#2563EB]" /> เพิ่มสถานประกอบการ / สาขาใหม่
+              </h2>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await adminAddBranch({
+                    companyName: compName.trim(),
+                    branchName: branchName.trim(),
+                    address: branchAddr.trim(),
+                    province: branchProvince.trim(),
+                    latitude: branchCoords?.lat ?? null,
+                    longitude: branchCoords?.lng ?? null,
+                    geofenceRadiusM: branchRadius || 100,
+                    phone: branchPhone.trim(),
+                  });
+                  setCompName('');
+                  setBranchName('');
+                  setBranchAddr('');
+                  setBranchProvince('');
+                  setBranchPhone('');
+                  setBranchCoords(null);
+                  setBranchRadius(100);
+                }}
+                className="space-y-3"
+              >
+                <input required value={compName} onChange={(e) => setCompName(e.target.value)} placeholder="ชื่อบริษัท / องค์กร" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+                <input required value={branchName} onChange={(e) => setBranchName(e.target.value)} placeholder="ชื่อสาขา" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+                <input required value={branchAddr} onChange={(e) => setBranchAddr(e.target.value)} placeholder="ที่อยู่สาขา" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+                <div className="grid grid-cols-2 gap-3">
+                  <input required value={branchProvince} onChange={(e) => setBranchProvince(e.target.value)} placeholder="จังหวัด" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+                  <input value={branchPhone} onChange={(e) => setBranchPhone(e.target.value)} placeholder="เบอร์ติดต่อ" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+                </div>
+
+                <LocationPickerMap
+                  mode="picker"
+                  value={branchCoords}
+                  radiusM={branchRadius}
+                  onRadiusChange={setBranchRadius}
+                  onChange={(coords, resolvedAddress) => {
+                    setBranchCoords(coords);
+                    if (resolvedAddress && !branchAddr.trim()) setBranchAddr(resolvedAddress);
+                  }}
+                  heightClass="h-64"
+                />
+
+                <button type="submit" className="w-full py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer">
+                  <Plus size={14} /> บันทึกสถานประกอบการ
+                </button>
+              </form>
+
+              <div className="pt-4 border-t border-[#E6EAF2]">
+                <h3 className="text-sm font-semibold text-[#172033] mb-2">7 สาขาวิชาของวิทยาลัยพณิชยการอินทราชัย</h3>
+                <ul className="space-y-1 text-xs text-[#334155]">
+                  {DEPARTMENTS.map((d, idx) => (
+                    <li key={d}>{idx + 1}. {d}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 divide-y divide-[#E6EAF2] max-h-[820px] overflow-y-auto">
+              {branches.length === 0 ? (
+                <p className="py-8 text-center text-xs text-[#7A869A]">ยังไม่มีข้อมูลสถานประกอบการในระบบ</p>
+              ) : (
+                branches.map((b) => {
+                  const hasPin =
+                    typeof b.latitude === 'number' &&
+                    typeof b.longitude === 'number' &&
+                    !(b.latitude === 0 && b.longitude === 0);
+                  return (
+                    <div key={b.id} className="py-4 first:pt-0 last:pb-0 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-[#172033]">{b.companyName}</div>
+                          <p className="text-xs text-[#2563EB] font-medium">{b.branchName}</p>
+                        </div>
+                        <StatusText
+                          tone={
+                            b.approvalStatus === 'approved'
+                              ? 'green'
+                              : b.approvalStatus === 'rejected'
+                              ? 'red'
+                              : 'amber'
+                          }
+                          label={
+                            b.approvalStatus === 'approved'
+                              ? 'อนุมัติแล้ว'
+                              : b.approvalStatus === 'rejected'
+                              ? 'ไม่อนุมัติ'
+                              : 'รอตรวจสอบ'
+                          }
+                        />
+                      </div>
+                      <p className="text-xs text-[#5B677D]">
+                        {b.address}{b.province ? ` · ${b.province}` : ''}{b.phone ? ` · โทร. ${b.phone}` : ''}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+                        <span className={b.locationVerified ? 'text-[#059669] font-semibold' : 'text-[#B45309] font-semibold'}>
+                          {!hasPin
+                            ? 'ยังไม่ปักหมุดพิกัด'
+                            : b.locationVerified
+                            ? `ยืนยันพิกัดแล้ว (รัศมี ${b.geofenceRadiusM} ม.)`
+                            : `รอตรวจพิกัด (รัศมี ${b.geofenceRadiusM} ม.)`}
+                        </span>
+                        {hasPin && (
+                          <a
+                            href={`https://www.google.com/maps?q=${b.latitude},${b.longitude}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[#2563EB] hover:underline font-mono"
+                          >
+                            {b.latitude!.toFixed(5)}, {b.longitude!.toFixed(5)} <ExternalLink size={10} />
+                          </a>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingBranch(b);
+                            setEditPinCoords(hasPin ? { lat: b.latitude!, lng: b.longitude! } : null);
+                            setEditPinRadius(b.geofenceRadiusM || 100);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-[11px] font-semibold text-[#334155] cursor-pointer"
+                        >
+                          <MapPin size={12} /> แก้ไขหมุด / รัศมี
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewingBranchId === b.id}
+                          onClick={async () => {
+                            setReviewingBranchId(b.id);
+                            try {
+                              await adminReviewCompanyBranch({
+                                branchId: b.id,
+                                approvalStatus: 'approved',
+                                locationVerified: hasPin,
+                                note: 'ผู้ดูแลระบบอนุมัติสถานประกอบการ',
+                              });
+                            } finally {
+                              setReviewingBranchId(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#059669] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          <ShieldCheck size={12} /> {hasPin ? 'อนุมัติ + ยืนยันพิกัด' : 'อนุมัติบริษัท'}
+                        </button>
+                        {b.approvalStatus !== 'rejected' && (
+                          <button
+                            type="button"
+                            disabled={reviewingBranchId === b.id}
+                            onClick={async () => {
+                              setReviewingBranchId(b.id);
+                              try {
+                                await adminReviewCompanyBranch({
+                                  branchId: b.id,
+                                  approvalStatus: 'rejected',
+                                  locationVerified: false,
+                                  note: 'ข้อมูลไม่ครบถ้วนหรือพิกัดไม่ถูกต้อง',
+                                });
+                              } finally {
+                                setReviewingBranchId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#FECACA] text-[#B91C1C] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            <X size={12} /> ไม่อนุมัติ
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
 
-          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 divide-y divide-[#E6EAF2]">
-            {branches.length === 0 ? (
-              <p className="py-8 text-center text-xs text-[#7A869A]">ยังไม่มีข้อมูลสถานประกอบการในระบบ</p>
-            ) : (
-              branches.map((b) => (
-                <div key={b.id} className="py-3.5 first:pt-0 last:pb-0">
-                  <div className="text-sm font-semibold text-[#172033]">{b.companyName}</div>
-                  <p className="text-xs text-[#2563EB] font-medium">{b.branchName}</p>
-                  <p className="text-xs text-[#5B677D] mt-0.5">
-                    {b.address}{b.province ? ` · ${b.province}` : ''}{b.phone ? ` · โทร. ${b.phone}` : ''}
-                  </p>
-                </div>
-              ))
+          <Modal
+            open={Boolean(editingBranch)}
+            title={editingBranch ? `แก้ไขพิกัดแผนที่: ${editingBranch.companyName} (${editingBranch.branchName})` : ''}
+            onClose={() => !savingPin && setEditingBranch(null)}
+            maxWidth="max-w-2xl"
+          >
+            {editingBranch && (
+              <div className="space-y-4">
+                <LocationPickerMap
+                  mode="picker"
+                  value={editPinCoords}
+                  radiusM={editPinRadius}
+                  onRadiusChange={setEditPinRadius}
+                  onChange={(coords) => setEditPinCoords(coords)}
+                  confirming={savingPin}
+                  confirmLabel="บันทึกและยืนยันพิกัดนี้"
+                  onConfirm={async () => {
+                    if (!editPinCoords) return;
+                    setSavingPin(true);
+                    try {
+                      const res = await updateCompanyBranchLocation({
+                        branchId: editingBranch.id,
+                        latitude: editPinCoords.lat,
+                        longitude: editPinCoords.lng,
+                        radiusM: editPinRadius,
+                        verify: true,
+                        note: 'ผู้ดูแลระบบปรับและยืนยันพิกัดจากหน้าจัดการบริษัท',
+                      });
+                      if (res.ok) setEditingBranch(null);
+                    } finally {
+                      setSavingPin(false);
+                    }
+                  }}
+                  heightClass="h-80"
+                />
+              </div>
             )}
-          </div>
+          </Modal>
         </div>
       )}
 

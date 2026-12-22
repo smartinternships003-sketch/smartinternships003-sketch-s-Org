@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -19,10 +19,13 @@ import {
   X,
   GraduationCap,
   LifeBuoy,
+  CheckCheck,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { COLLEGE_NAME_TH, ROLE_SHORT_LABELS } from '../../data/constants';
+import { formatBangkokDateTime } from '../../lib/tickets';
 import { UserAvatar, VerifiedBadge } from '../ui/Common';
+import type { NotificationItem } from '../../types';
 
 interface NavEntry {
   to: string;
@@ -52,20 +55,60 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   const {
     currentUser,
     logout,
+    notifications,
     unreadNotificationCount,
+    pendingAdminTicketCount,
+    markNotificationRead,
+    markAllNotificationsRead,
     activeRound,
     canAccessAdminPanel,
     isAdminDelegate,
   } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [bellOpen, setBellOpen] = useState(false);
+  const bellWrapperRef = useRef<HTMLDivElement | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!bellOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (bellWrapperRef.current && !bellWrapperRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBellOpen(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [bellOpen]);
 
   if (!currentUser) return null;
 
   const visibleNav = NAV_ITEMS.filter(
     (item) => !item.adminOnly || canAccessAdminPanel
   );
+
+  const recentNotifications = notifications.slice(0, 8);
+
+  const handleOpenNotification = (n: NotificationItem) => {
+    if (!n.isRead) {
+      markNotificationRead(n.id);
+    }
+    setBellOpen(false);
+    if (n.linkPath) {
+      navigate(n.linkPath);
+    } else if (n.ticketId) {
+      navigate(`/tickets/${n.ticketId}`);
+    } else {
+      navigate('/notifications');
+    }
+  };
 
   const bottomNav = [
     { to: '/', label: 'หน้าหลัก', icon: LayoutDashboard },
@@ -108,8 +151,16 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               <Icon size={18} className={active ? 'text-[#2563EB]' : 'text-[#7A869A]'} />
               <span className="truncate">{item.label}</span>
               {item.to === '/notifications' && unreadNotificationCount > 0 && (
-                <span className="ml-auto text-[11px] font-semibold text-[#DB2777] tabular-nums">
-                  {unreadNotificationCount}
+                <span className="ml-auto inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[#DC2626] text-white text-[10px] font-bold tabular-nums">
+                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                </span>
+              )}
+              {item.to === '/admin' && pendingAdminTicketCount > 0 && (
+                <span
+                  title="เรื่องร้องเรียนใหม่ / รอรับเรื่อง"
+                  className="ml-auto inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[#DB2777] text-white text-[10px] font-bold tabular-nums"
+                >
+                  {pendingAdminTicketCount > 99 ? '99+' : pendingAdminTicketCount}
                 </span>
               )}
             </NavLink>
@@ -200,17 +251,97 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => navigate('/notifications')}
-              className="relative p-2 rounded-lg text-[#5B677D] hover:text-[#172033] hover:bg-[#F1F5F9] transition-colors cursor-pointer"
-              aria-label="การแจ้งเตือน"
-            >
-              <Bell size={18} />
-              {unreadNotificationCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#DB2777]" />
+            {/* Header Bell Dropdown with Red Unread Numeric Badge */}
+            <div ref={bellWrapperRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setBellOpen((prev) => !prev)}
+                className="relative p-2 rounded-lg text-[#5B677D] hover:text-[#172033] hover:bg-[#F1F5F9] transition-colors cursor-pointer"
+                aria-label="การแจ้งเตือน"
+                aria-expanded={bellOpen}
+              >
+                <Bell size={18} />
+                {unreadNotificationCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#DC2626] text-white text-[10px] font-bold flex items-center justify-center tabular-nums shadow-xs ring-2 ring-white">
+                    {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                  </span>
+                )}
+              </button>
+
+              {bellOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] rounded-2xl bg-white border border-[#E6EAF2] shadow-xl overflow-hidden z-50">
+                  <div className="px-4 py-3 border-b border-[#E6EAF2] flex items-center justify-between gap-2 bg-[#F8FAFC]">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-bold text-[#172033]">การแจ้งเตือน</span>
+                      {unreadNotificationCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-bold tabular-nums">
+                          {unreadNotificationCount}
+                        </span>
+                      )}
+                    </div>
+                    {unreadNotificationCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => markAllNotificationsRead()}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                      >
+                        <CheckCheck size={13} /> อ่านทั้งหมด
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto divide-y divide-[#F1F5F9]">
+                    {recentNotifications.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-[#7A869A]">
+                        ยังไม่มีการแจ้งเตือนในขณะนี้
+                      </div>
+                    ) : (
+                      recentNotifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => handleOpenNotification(n)}
+                          className={`w-full text-left px-4 py-3 hover:bg-[#EFF6FF]/50 transition-colors cursor-pointer flex items-start gap-2.5 ${
+                            n.isRead ? 'bg-white' : 'bg-[#FDF2F8]/40'
+                          }`}
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full mt-1.5 shrink-0 ${
+                              n.isRead ? 'bg-[#CBD5E1]' : 'bg-[#DC2626]'
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <p className={`text-xs truncate ${n.isRead ? 'font-medium text-[#334155]' : 'font-bold text-[#172033]'}`}>
+                              {n.title}
+                            </p>
+                            <p className="text-[11px] text-[#5B677D] line-clamp-2 leading-snug">
+                              {n.body}
+                            </p>
+                            <p className="text-[10px] text-[#94A3B8]">
+                              {formatBangkokDateTime(n.createdAt)}
+                            </p>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="px-4 py-2.5 border-t border-[#E6EAF2] bg-[#F8FAFC] text-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBellOpen(false);
+                        navigate('/notifications');
+                      }}
+                      className="text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                    >
+                      ดูการแจ้งเตือนทั้งหมด
+                    </button>
+                  </div>
+                </div>
               )}
-            </button>
+            </div>
+
             <button
               type="button"
               onClick={() => navigate('/profile')}

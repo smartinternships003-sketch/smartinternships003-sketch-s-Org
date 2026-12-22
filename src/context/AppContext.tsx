@@ -11,6 +11,7 @@ import type {
   ChatMessage,
   ChatRoom,
   CompanyBranch,
+  CompanyJoinRequest,
   ConfidentialReport,
   DailyLog,
   DepartmentName,
@@ -40,7 +41,7 @@ import type {
   UserRole,
 } from '../types';
 import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { STORAGE_BUCKETS, isSupabaseConfigured, supabase } from '../lib/supabase';
 import { isValidUuid, nullableText, nullableUuid, requireUuid } from '../lib/uuid';
 import { uploadTicketEvidenceImages } from '../lib/tickets';
 
@@ -81,6 +82,7 @@ interface AppContextValue {
   currentUser: Profile | null;
   profiles: Profile[];
   branches: CompanyBranch[];
+  companyJoinRequests: CompanyJoinRequest[];
   rounds: InternshipRound[];
   studyGroups: StudyGroupItem[];
   centralSettings: CentralSettings;
@@ -127,6 +129,7 @@ interface AppContextValue {
   getAccumulatedHours: (studentId: string) => number;
   hasAdminPerm: (key: AdminPermissionKey) => boolean;
   unreadNotificationCount: number;
+  pendingAdminTicketCount: number;
 
   // Auth & Profile
   login: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
@@ -138,7 +141,44 @@ interface AppContextValue {
 
   // Admin
   adminUpdateUserStatus: (userIds: string[], status: AccountStatus, note?: string) => Promise<void>;
-  adminAddBranch: (branch: Omit<CompanyBranch, 'id' | 'companyId'>) => Promise<void>;
+  adminAddBranch: (branch: Omit<CompanyBranch, 'id' | 'companyId' | 'approvalStatus' | 'locationVerified'>) => Promise<void>;
+  submitCompanyRequest: (payload: {
+    companyName: string;
+    branchName?: string;
+    businessType?: string;
+    address: string;
+    province?: string;
+    phone?: string;
+    email?: string;
+    latitude?: number | null;
+    longitude?: number | null;
+    geofenceRadiusM?: number;
+  }) => Promise<{ ok: boolean; companyId?: string; branchId?: string; approvalStatus?: string; error?: string }>;
+  requestJoinCompany: (payload: {
+    branchId: string;
+    jobTitle?: string;
+    note?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  updateCompanyBranchLocation: (payload: {
+    branchId: string;
+    latitude: number;
+    longitude: number;
+    address?: string;
+    radiusM?: number;
+    verify?: boolean;
+    note?: string;
+  }) => Promise<{ ok: boolean; locationVerified?: boolean; error?: string }>;
+  adminReviewCompanyBranch: (payload: {
+    branchId: string;
+    approvalStatus: 'approved' | 'rejected' | 'pending';
+    locationVerified: boolean;
+    note?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  adminReviewCompanyJoinRequest: (payload: {
+    requestId: string;
+    status: 'approved' | 'rejected';
+    note?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   adminAddRound: (round: Omit<InternshipRound, 'id' | 'isClosed'>) => Promise<void>;
   adminCloseRound: (roundId: string) => Promise<void>;
   adminAddStudyGroup: (group: Omit<StudyGroupItem, 'id'>) => Promise<void>;
@@ -157,8 +197,26 @@ interface AppContextValue {
   configureMentorSchedule: (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => Promise<void>;
 
   // Attendance
-  checkInAttendance: (payload: { lat?: number; lng?: number; distanceM?: number; isOffsite: boolean; offsiteReason?: string }) => Promise<void>;
-  checkOutAttendance: (recordId: string, lat?: number, lng?: number) => Promise<void>;
+  checkInAttendance: (payload: {
+    lat?: number;
+    lng?: number;
+    accuracyM?: number;
+    distanceM?: number;
+    isOffsite: boolean;
+    offsiteReason?: string;
+    proofFile?: File | null;
+  }) => Promise<{ ok: boolean; error?: string; warning?: string }>;
+  checkOutAttendance: (
+    recordId: string,
+    lat?: number,
+    lng?: number,
+    accuracyM?: number
+  ) => Promise<{ ok: boolean; error?: string }>;
+  reviewOffsiteAttendance: (
+    attendanceId: string,
+    decision: 'approved' | 'rejected',
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   submitAttendanceCorrection: (payload: { workDate: string; requestedCheckIn: string; requestedCheckOut: string; reason: string }) => Promise<{ ok: boolean; message: string }>;
   reviewAttendanceCorrection: (id: string, status: ReviewStatus, mentorNote: string) => Promise<void>;
 
@@ -259,6 +317,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [deptNameToId, setDeptNameToId] = useState<Record<string, string>>({});
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [branches, setBranches] = useState<CompanyBranch[]>([]);
+  const [companyJoinRequests, setCompanyJoinRequests] = useState<CompanyJoinRequest[]>([]);
   const [rounds, setRounds] = useState<InternshipRound[]>([]);
   const [studyGroups, setStudyGroups] = useState<StudyGroupItem[]>([]);
   const [centralSettings, setCentralSettings] = useState<CentralSettings>(DEFAULT_SETTINGS);
@@ -531,7 +590,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ] = await Promise.all([
         supabase.from('departments').select('id, name_th'),
         supabase.from('profiles').select('*').order('created_at', { ascending: false }),
-        supabase.from('companies').select('id, name'),
+        supabase.from('companies').select('*'),
         supabase.from('company_branches').select('*').order('created_at', { ascending: false }),
         supabase.from('academic_years').select('id, year_be, semester'),
         supabase.from('internship_rounds').select('*').order('start_date', { ascending: false }),
@@ -590,9 +649,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setDeptIdToName(dMap);
       setDeptNameToId(dRev);
 
-      const compNameMap: Record<string, string> = {};
-      (compRes.data ?? []).forEach((c: { id: string; name: string }) => {
-        compNameMap[c.id] = c.name;
+      const compMap: Record<string, Record<string, unknown>> = {};
+      (compRes.data ?? []).forEach((c: Record<string, unknown>) => {
+        compMap[String(c.id)] = c;
+      });
+
+      const sgIdToCode: Record<string, string> = {};
+      (groupsRes.data ?? []).forEach((g: Record<string, unknown>) => {
+        sgIdToCode[String(g.id)] = String(g.room_code ?? '');
       });
 
       const acadMap: Record<string, string> = {};
@@ -600,52 +664,96 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         acadMap[a.id] = `${a.semester}/${a.year_be}`;
       });
 
-      const mappedProfiles: Profile[] = (profRes.data ?? []).map((p: Record<string, unknown>) => ({
-        id: String(p.id),
-        email: String(p.email ?? ''),
-        role: (p.role as UserRole) ?? 'student',
-        isSuperAdmin: Boolean(p.is_super_admin),
-        accountStatus: (p.account_status as AccountStatus) ?? 'incomplete',
-        isVerified: Boolean(p.is_verified),
-        emailVerified: Boolean(p.email_verified_at),
-        profileCompletion: Number(p.profile_completion ?? 0),
-        fullName: String(p.full_name ?? ''),
-        phone: String(p.phone ?? ''),
-        avatarUrl: p.avatar_url ? String(p.avatar_url) : undefined,
-        signatureDataUrl: p.signature_url ? String(p.signature_url) : undefined,
-        lineId: p.line_id ? String(p.line_id) : undefined,
-        studentCode: p.student_code ? String(p.student_code) : undefined,
-        department: p.department_id ? dMap[String(p.department_id)] : undefined,
-        studyLevel: p.study_level as StudyLevel | undefined,
-        studyGroup: p.study_group_id ? String(p.study_group_id) : undefined,
-        emergencyContactName: p.emergency_contact_name ? String(p.emergency_contact_name) : undefined,
-        emergencyContactPhone: p.emergency_contact_phone ? String(p.emergency_contact_phone) : undefined,
-        employeeCode: p.employee_code ? String(p.employee_code) : undefined,
-        academicPosition: p.academic_position ? String(p.academic_position) : undefined,
-        companyBranchId: p.company_branch_id ? String(p.company_branch_id) : undefined,
-        jobTitle: p.job_title ? String(p.job_title) : undefined,
-        adminReviewNote: p.admin_review_note ? String(p.admin_review_note) : undefined,
-        createdAt: String(p.created_at ?? new Date().toISOString()),
-      }));
+      const mappedProfiles: Profile[] = (profRes.data ?? []).map((p: Record<string, unknown>) => {
+        const textGroup = p.study_group_text ? String(p.study_group_text).trim() : '';
+        const legacyGroupCode = p.study_group_id ? sgIdToCode[String(p.study_group_id)] ?? '' : '';
+        return {
+          id: String(p.id),
+          email: String(p.email ?? ''),
+          role: (p.role as UserRole) ?? 'student',
+          isSuperAdmin: Boolean(p.is_super_admin),
+          accountStatus: (p.account_status as AccountStatus) ?? 'incomplete',
+          isVerified: Boolean(p.is_verified),
+          emailVerified: Boolean(p.email_verified_at),
+          profileCompletion: Number(p.profile_completion ?? 0),
+          fullName: String(p.full_name ?? ''),
+          phone: String(p.phone ?? ''),
+          avatarUrl: p.avatar_url ? String(p.avatar_url) : undefined,
+          signatureDataUrl: p.signature_url ? String(p.signature_url) : undefined,
+          lineId: p.line_id ? String(p.line_id) : undefined,
+          studentCode: p.student_code ? String(p.student_code) : undefined,
+          department: p.department_id ? dMap[String(p.department_id)] : undefined,
+          studyLevel: p.study_level as StudyLevel | undefined,
+          studyGroup: textGroup || legacyGroupCode || undefined,
+          emergencyContactName: p.emergency_contact_name ? String(p.emergency_contact_name) : undefined,
+          emergencyContactPhone: p.emergency_contact_phone ? String(p.emergency_contact_phone) : undefined,
+          employeeCode: p.employee_code ? String(p.employee_code) : undefined,
+          academicPosition: p.academic_position ? String(p.academic_position) : undefined,
+          companyBranchId: p.company_branch_id ? String(p.company_branch_id) : undefined,
+          companyNameInput: p.company_name_input ? String(p.company_name_input) : undefined,
+          businessType: p.business_type ? String(p.business_type) : undefined,
+          companyAddressInput: p.company_address_input ? String(p.company_address_input) : undefined,
+          jobTitle: p.job_title ? String(p.job_title) : undefined,
+          adminReviewNote: p.admin_review_note ? String(p.admin_review_note) : undefined,
+          createdAt: String(p.created_at ?? new Date().toISOString()),
+        };
+      });
       setProfiles(mappedProfiles);
 
       const pName = (id?: unknown) =>
         mappedProfiles.find((u) => u.id === String(id ?? ''))?.fullName ?? '';
 
       setBranches(
-        (brRes.data ?? []).map((b: Record<string, unknown>) => ({
-          id: String(b.id),
-          companyId: String(b.company_id),
-          companyName: compNameMap[String(b.company_id)] ?? '',
-          branchName: String(b.branch_name ?? ''),
-          address: String(b.address ?? ''),
-          province: String(b.province ?? 'กรุงเทพมหานคร'),
-          latitude: Number(b.latitude ?? 0),
-          longitude: Number(b.longitude ?? 0),
-          geofenceRadiusM: Number(b.geofence_radius_m ?? 250),
-          phone: String(b.phone ?? ''),
-        }))
+        (brRes.data ?? []).map((b: Record<string, unknown>) => {
+          const comp = compMap[String(b.company_id)] ?? {};
+          const rawLat = b.latitude !== null && b.latitude !== undefined ? Number(b.latitude) : null;
+          const rawLng = b.longitude !== null && b.longitude !== undefined ? Number(b.longitude) : null;
+          const isZero =
+            rawLat !== null && rawLng !== null && Math.abs(rawLat) < 0.0001 && Math.abs(rawLng) < 0.0001;
+          return {
+            id: String(b.id),
+            companyId: String(b.company_id),
+            companyName: String(comp.name ?? ''),
+            businessType: comp.business_type ? String(comp.business_type) : undefined,
+            branchName: String(b.branch_name ?? ''),
+            address: String(b.address ?? ''),
+            province: String(b.province ?? 'กรุงเทพมหานคร'),
+            latitude: rawLat !== null && !isZero ? rawLat : null,
+            longitude: rawLng !== null && !isZero ? rawLng : null,
+            geofenceRadiusM: Number(b.geofence_radius_meters ?? b.geofence_radius_m ?? 100),
+            phone: String(b.phone ?? ''),
+            approvalStatus: (comp.approval_status as CompanyBranch['approvalStatus']) ?? 'approved',
+            reviewNote: comp.review_note ? String(comp.review_note) : undefined,
+            locationVerified: Boolean(b.location_verified),
+            locationUpdatedAt: b.location_updated_at ? String(b.location_updated_at) : undefined,
+            locationUpdatedBy: b.location_updated_by ? String(b.location_updated_by) : undefined,
+            createdBy: comp.created_by ? String(comp.created_by) : undefined,
+          };
+        })
       );
+
+      // Load company join requests safely (table added in migration 0010)
+      supabase
+        .from('company_join_requests')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .then(({ data: jrData, error: jrErr }) => {
+          if (!jrErr && jrData) {
+            setCompanyJoinRequests(
+              jrData.map((r: Record<string, unknown>) => ({
+                id: String(r.id),
+                requesterId: String(r.requester_id),
+                companyId: String(r.company_id),
+                companyBranchId: String(r.company_branch_id),
+                jobTitle: r.job_title ? String(r.job_title) : undefined,
+                note: r.note ? String(r.note) : undefined,
+                status: (r.status as CompanyJoinRequest['status']) ?? 'pending',
+                reviewNote: r.review_note ? String(r.review_note) : undefined,
+                createdAt: String(r.created_at),
+              }))
+            );
+          }
+        });
 
       setRounds(
         (roundsRes.data ?? []).map((r: Record<string, unknown>) => ({
@@ -752,18 +860,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           studentId: String(a.student_id),
           mentorMatchId: String(a.mentor_match_id),
           roundId: String(a.round_id),
+          companyBranchId: a.company_branch_id ? String(a.company_branch_id) : undefined,
           workDate: String(a.work_date),
           shiftType: (a.shift_type as ShiftType) ?? 'normal',
           checkInAt: a.check_in_at ? String(a.check_in_at) : undefined,
           checkOutAt: a.check_out_at ? String(a.check_out_at) : undefined,
-          checkInLat: a.check_in_lat !== null ? Number(a.check_in_lat) : undefined,
-          checkInLng: a.check_in_lng !== null ? Number(a.check_in_lng) : undefined,
-          distanceM: a.check_in_distance_m !== null ? Number(a.check_in_distance_m) : undefined,
+          checkInLat: a.check_in_lat !== null && a.check_in_lat !== undefined ? Number(a.check_in_lat) : undefined,
+          checkInLng: a.check_in_lng !== null && a.check_in_lng !== undefined ? Number(a.check_in_lng) : undefined,
+          checkInAccuracyM:
+            a.check_in_accuracy_m !== null && a.check_in_accuracy_m !== undefined
+              ? Number(a.check_in_accuracy_m)
+              : undefined,
+          checkOutLat: a.check_out_lat !== null && a.check_out_lat !== undefined ? Number(a.check_out_lat) : undefined,
+          checkOutLng: a.check_out_lng !== null && a.check_out_lng !== undefined ? Number(a.check_out_lng) : undefined,
+          checkOutAccuracyM:
+            a.check_out_accuracy_m !== null && a.check_out_accuracy_m !== undefined
+              ? Number(a.check_out_accuracy_m)
+              : undefined,
+          companyLat: a.company_lat !== null && a.company_lat !== undefined ? Number(a.company_lat) : undefined,
+          companyLng: a.company_lng !== null && a.company_lng !== undefined ? Number(a.company_lng) : undefined,
+          allowedRadiusM:
+            a.allowed_radius_m !== null && a.allowed_radius_m !== undefined
+              ? Number(a.allowed_radius_m)
+              : undefined,
+          distanceM:
+            a.check_in_distance_m !== null && a.check_in_distance_m !== undefined
+              ? Number(a.check_in_distance_m)
+              : undefined,
+          isWithinGeofence:
+            typeof a.is_within_geofence === 'boolean' ? a.is_within_geofence : undefined,
+          locationWarning: a.location_warning ? String(a.location_warning) : undefined,
           isOffsite: Boolean(a.is_offsite),
           offsiteReason: a.offsite_reason ? String(a.offsite_reason) : undefined,
+          proofPath: a.proof_path ? String(a.proof_path) : undefined,
           breakMinutes: Number(a.break_minutes ?? 60),
           netHours: Number(a.net_hours ?? 0),
           status: (a.status as AttendanceRecord['status']) ?? 'present',
+          approvalStatus: a.approval_status
+            ? (a.approval_status as AttendanceRecord['approvalStatus'])
+            : undefined,
           mentorNote: a.mentor_note ? String(a.mentor_note) : undefined,
         }))
       );
@@ -1043,13 +1178,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => sub.subscription.unsubscribe();
   }, [checkSuperAdminExists, refreshAllData, resetAllState]);
 
-  // Realtime subscriptions for notifications, chat messages, tickets & admin permissions
+  // Realtime subscriptions for notifications, chat, tickets, companies, attendance & polling fallback
   useEffect(() => {
     const client = supabase;
     if (!client || !isAuthenticated) return;
     const channel = client
       .channel('smart-internship-live')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, () => {
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, () => {
         refreshAllData();
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, () => {
@@ -1061,11 +1196,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'confidential_reports' }, () => {
         refreshAllData();
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'company_branches' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'company_join_requests' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'attendance_records' }, () => {
+        refreshAllData();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
         refreshAdminPermissions();
       })
       .subscribe();
+
+    // Polling fallback in case Realtime websocket drops temporarily
+    const pollTimer = window.setInterval(() => {
+      refreshAllData();
+      refreshTickets();
+    }, 25000);
+
     return () => {
+      window.clearInterval(pollTimer);
       client.removeChannel(channel);
     };
   }, [isAuthenticated, refreshAdminPermissions, refreshAllData, refreshTickets]);
@@ -1139,6 +1291,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!currentUser) return 0;
     return notifications.filter((n) => !n.isRead && n.userId === currentUser.id).length;
   }, [notifications, currentUser]);
+
+  const pendingAdminTicketCount = useMemo(() => {
+    if (!currentUser) return 0;
+    const isTicketAdmin =
+      Boolean(currentUser.isSuperAdmin) ||
+      currentUser.role === 'admin' ||
+      myAdminPermissions.includes('manage_tickets');
+    if (!isTicketAdmin) return 0;
+    return (
+      tickets.filter((t) => t.status === 'pending' || t.status === 'reopened').length +
+      confidentialReports.filter((r) => r.status === 'open').length
+    );
+  }, [confidentialReports, currentUser, myAdminPermissions, tickets]);
 
   // --- Auth Actions ---
   const login = useCallback(
@@ -1253,7 +1418,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : currentUser.studyLevel,
         studyGroup:
           currentUser.role === 'student' && updates.studyGroup !== undefined
-            ? (nullableUuid(updates.studyGroup) ?? undefined)
+            ? (nullableText(updates.studyGroup) ?? undefined)
             : currentUser.studyGroup,
         emergencyContactName:
           currentUser.role === 'student' && updates.emergencyContactName !== undefined
@@ -1275,6 +1440,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           currentUser.role === 'mentor' && updates.companyBranchId !== undefined
             ? (nullableUuid(updates.companyBranchId) ?? undefined)
             : currentUser.companyBranchId,
+        companyNameInput:
+          currentUser.role === 'mentor' && updates.companyNameInput !== undefined
+            ? (nullableText(updates.companyNameInput) ?? undefined)
+            : currentUser.companyNameInput,
+        businessType:
+          currentUser.role === 'mentor' && updates.businessType !== undefined
+            ? (nullableText(updates.businessType) ?? undefined)
+            : currentUser.businessType,
+        companyAddressInput:
+          currentUser.role === 'mentor' && updates.companyAddressInput !== undefined
+            ? (nullableText(updates.companyAddressInput) ?? undefined)
+            : currentUser.companyAddressInput,
         jobTitle:
           currentUser.role === 'mentor' && updates.jobTitle !== undefined
             ? (nullableText(updates.jobTitle) ?? undefined)
@@ -1293,21 +1470,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           departmentUuid = mappedDeptId;
         }
-      }
-
-      let studyGroupUuid: string | null = null;
-      if (currentUser.role === 'student' && updates.studyGroup !== undefined) {
-        const rawGroup = typeof updates.studyGroup === 'string' ? updates.studyGroup.trim() : '';
-        if (rawGroup) {
-          const check = requireUuid(rawGroup, 'กลุ่มเรียน');
-          if (!check.ok) {
-            toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', check.error);
-            return { ok: false, error: check.error };
-          }
-          studyGroupUuid = check.value;
-        }
-      } else if (currentUser.role === 'student') {
-        studyGroupUuid = nullableUuid(currentUser.studyGroup);
       }
 
       let branchUuid: string | null = null;
@@ -1341,7 +1503,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         payload.student_code = nullableText(merged.studentCode);
         payload.department_id = departmentUuid;
         payload.study_level = merged.studyLevel || null;
-        payload.study_group_id = studyGroupUuid;
+        // Free-text study group stored in TEXT column (never send text to study_group_id UUID column!)
+        payload.study_group_text = nullableText(merged.studyGroup);
         payload.emergency_contact_name = nullableText(merged.emergencyContactName);
         payload.emergency_contact_phone = nullableText(merged.emergencyContactPhone);
       } else if (currentUser.role === 'teacher') {
@@ -1350,6 +1513,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         payload.academic_position = nullableText(merged.academicPosition);
       } else if (currentUser.role === 'mentor') {
         payload.company_branch_id = branchUuid;
+        payload.company_name_input = nullableText(merged.companyNameInput);
+        payload.business_type = nullableText(merged.businessType);
+        payload.company_address_input = nullableText(merged.companyAddressInput);
         payload.job_title = nullableText(merged.jobTitle);
       } else {
         // Admin / Super Admin: does NOT touch company_branch_id, student fields, or require round/department
@@ -1415,12 +1581,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const adminAddBranch = useCallback(
-    async (branch: Omit<CompanyBranch, 'id' | 'companyId'>) => {
+    async (branch: Omit<CompanyBranch, 'id' | 'companyId' | 'approvalStatus' | 'locationVerified'>) => {
       const client = requireClient();
       if (!client) return;
+      const validLat =
+        branch.latitude !== null &&
+        branch.longitude !== null &&
+        !(Math.abs(branch.latitude) < 0.0001 && Math.abs(branch.longitude) < 0.0001);
+      const radius = Math.max(30, Math.min(5000, branch.geofenceRadiusM || 100));
+
       const { data: comp, error: cErr } = await client
         .from('companies')
-        .upsert({ name: branch.companyName }, { onConflict: 'name' })
+        .upsert(
+          {
+            name: branch.companyName,
+            business_type: nullableText(branch.businessType),
+            approval_status: 'approved',
+          },
+          { onConflict: 'name' }
+        )
         .select('id')
         .single();
       if (cErr || !comp) {
@@ -1432,9 +1611,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         branch_name: branch.branchName,
         address: branch.address,
         province: branch.province,
-        latitude: branch.latitude || null,
-        longitude: branch.longitude || null,
-        geofence_radius_m: branch.geofenceRadiusM,
+        latitude: validLat ? branch.latitude : null,
+        longitude: validLat ? branch.longitude : null,
+        geofence_radius_m: radius,
+        geofence_radius_meters: radius,
+        location_verified: validLat,
+        location_updated_at: validLat ? new Date().toISOString() : null,
+        location_updated_by: validLat && currentUser ? currentUser.id : null,
         phone: branch.phone,
       });
       if (error) toast('error', 'เพิ่มสาขาไม่สำเร็จ', error.message);
@@ -1442,6 +1625,175 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await refreshAllData();
         toast('success', 'เพิ่มสถานประกอบการ/สาขาเรียบร้อย');
       }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const submitCompanyRequest = useCallback(
+    async (payload: {
+      companyName: string;
+      branchName?: string;
+      businessType?: string;
+      address: string;
+      province?: string;
+      phone?: string;
+      email?: string;
+      latitude?: number | null;
+      longitude?: number | null;
+      geofenceRadiusM?: number;
+    }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนดำเนินการ' };
+      const hasPin =
+        typeof payload.latitude === 'number' &&
+        typeof payload.longitude === 'number' &&
+        !(Math.abs(payload.latitude) < 0.0001 && Math.abs(payload.longitude) < 0.0001);
+
+      const { data, error } = await client.rpc('submit_company_request', {
+        p_company_name: payload.companyName.trim(),
+        p_branch_name: payload.branchName?.trim() || 'สำนักงานใหญ่',
+        p_business_type: nullableText(payload.businessType),
+        p_address: payload.address.trim(),
+        p_province: payload.province?.trim() || 'กรุงเทพมหานคร',
+        p_phone: nullableText(payload.phone),
+        p_email: nullableText(payload.email),
+        p_latitude: hasPin ? payload.latitude : null,
+        p_longitude: hasPin ? payload.longitude : null,
+        p_geofence_radius_m: Math.max(30, Math.min(5000, payload.geofenceRadiusM ?? 100)),
+      });
+      if (error) {
+        const msg = isMissingTableError(error)
+          ? 'กรุณารัน supabase/migrations/0010_study_group_company_geo_attendance_tickets.sql ใน Supabase SQL Editor ก่อนใช้งานฟีเจอร์นี้'
+          : error.message;
+        toast('error', 'ส่งข้อมูลสถานประกอบการไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+      await refreshAllData();
+      const result = (data ?? {}) as { company_id?: string; branch_id?: string; approval_status?: string };
+      toast(
+        'success',
+        result.approval_status === 'approved'
+          ? 'บันทึกสถานประกอบการเรียบร้อยแล้ว'
+          : 'ส่งคำขอเพิ่มสถานประกอบการใหม่แล้ว รอผู้ดูแลระบบตรวจสอบ'
+      );
+      return {
+        ok: true,
+        companyId: result.company_id,
+        branchId: result.branch_id,
+        approvalStatus: result.approval_status,
+      };
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const requestJoinCompany = useCallback(
+    async (payload: { branchId: string; jobTitle?: string; note?: string }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนดำเนินการ' };
+      const check = requireUuid(payload.branchId, 'สาขาสถานประกอบการ');
+      if (!check.ok) return { ok: false, error: check.error };
+      const { error } = await client.rpc('request_join_company', {
+        p_branch_id: check.value,
+        p_job_title: nullableText(payload.jobTitle),
+        p_note: nullableText(payload.note),
+      });
+      if (error) {
+        toast('error', 'ส่งคำขอเข้าร่วมไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ส่งคำขอเข้าร่วมสถานประกอบการแล้ว รอผู้ดูแลระบบอนุมัติ');
+      return { ok: true };
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const updateCompanyBranchLocation = useCallback(
+    async (payload: {
+      branchId: string;
+      latitude: number;
+      longitude: number;
+      address?: string;
+      radiusM?: number;
+      verify?: boolean;
+      note?: string;
+    }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนดำเนินการ' };
+      const check = requireUuid(payload.branchId, 'สาขาสถานประกอบการ');
+      if (!check.ok) return { ok: false, error: check.error };
+      const { data, error } = await client.rpc('update_company_branch_location', {
+        p_branch_id: check.value,
+        p_latitude: payload.latitude,
+        p_longitude: payload.longitude,
+        p_address: nullableText(payload.address),
+        p_radius_m: Math.max(30, Math.min(5000, payload.radiusM ?? 100)),
+        p_verify: Boolean(payload.verify),
+        p_note: nullableText(payload.note),
+      });
+      if (error) {
+        toast('error', 'บันทึกพิกัดไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      const verified = Boolean((data as { location_verified?: boolean } | null)?.location_verified);
+      toast(
+        'success',
+        verified
+          ? 'บันทึกและยืนยันพิกัดสถานประกอบการแล้ว'
+          : 'บันทึกพิกัดและรัศมีแล้ว (รอผู้ดูแลระบบตรวจสอบ)'
+      );
+      return { ok: true, locationVerified: verified };
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const adminReviewCompanyBranch = useCallback(
+    async (payload: {
+      branchId: string;
+      approvalStatus: 'approved' | 'rejected' | 'pending';
+      locationVerified: boolean;
+      note?: string;
+    }) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const check = requireUuid(payload.branchId, 'สาขาสถานประกอบการ');
+      if (!check.ok) return { ok: false, error: check.error };
+      const { error } = await client.rpc('admin_review_company_branch', {
+        p_branch_id: check.value,
+        p_approval_status: payload.approvalStatus,
+        p_location_verified: payload.locationVerified,
+        p_note: nullableText(payload.note),
+      });
+      if (error) {
+        toast('error', 'บันทึกผลการตรวจสอบไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'บันทึกผลการตรวจสอบสถานประกอบการเรียบร้อยแล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const adminReviewCompanyJoinRequest = useCallback(
+    async (payload: { requestId: string; status: 'approved' | 'rejected'; note?: string }) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const check = requireUuid(payload.requestId, 'คำขอเข้าร่วม');
+      if (!check.ok) return { ok: false, error: check.error };
+      const { error } = await client.rpc('admin_review_company_join_request', {
+        p_request_id: check.value,
+        p_status: payload.status,
+        p_note: nullableText(payload.note),
+      });
+      if (error) {
+        toast('error', 'พิจารณาคำขอเข้าร่วมไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', payload.status === 'approved' ? 'อนุมัติคำขอเข้าร่วมแล้ว' : 'ปฏิเสธคำขอเข้าร่วมแล้ว');
+      return { ok: true };
     },
     [refreshAllData, requireClient, toast]
   );
@@ -1843,58 +2195,126 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
-  // --- Attendance ---
+  // --- Attendance (Server-side Haversine verification + Offsite approval) ---
   const checkInAttendance = useCallback(
-    async (payload: { lat?: number; lng?: number; distanceM?: number; isOffsite: boolean; offsiteReason?: string }) => {
+    async (payload: {
+      lat?: number;
+      lng?: number;
+      accuracyM?: number;
+      distanceM?: number;
+      isOffsite: boolean;
+      offsiteReason?: string;
+      proofFile?: File | null;
+    }): Promise<{ ok: boolean; error?: string; warning?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) return;
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนลงเวลา' };
       const match = getActiveMentorMatch(currentUser.id);
       if (!match) {
-        toast('error', 'ยังไม่สามารถลงเวลาได้', 'กรุณาจับคู่กับพี่เลี้ยงก่อน');
-        return;
+        const msg = 'กรุณาจับคู่กับพี่เลี้ยงสถานประกอบการที่อนุมัติแล้วก่อนลงเวลา';
+        toast('error', 'ยังไม่สามารถลงเวลาได้', msg);
+        return { ok: false, error: msg };
       }
-      const { error } = await client.from('attendance_records').insert({
-        student_id: currentUser.id,
-        mentor_match_id: match.id,
-        round_id: activeRound.id,
-        work_date: new Date().toISOString().slice(0, 10),
-        shift_type: match.shiftType,
-        check_in_at: new Date().toISOString(),
-        check_in_lat: payload.lat ?? null,
-        check_in_lng: payload.lng ?? null,
-        check_in_distance_m: payload.distanceM ?? null,
-        is_offsite: payload.isOffsite,
-        offsite_reason: payload.offsiteReason ?? null,
-        break_minutes: match.breakMinutes,
-        status: payload.isOffsite ? 'offsite_pending' : 'present',
+
+      let proofPath: string | null = null;
+      if (payload.proofFile) {
+        const ext = (payload.proofFile.name.split('.').pop() || 'jpg').toLowerCase();
+        const allowedExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext) ? ext : 'jpg';
+        const mime =
+          payload.proofFile.type === 'image/png'
+            ? 'image/png'
+            : payload.proofFile.type === 'image/webp'
+            ? 'image/webp'
+            : 'image/jpeg';
+        const storagePath = `${currentUser.id}/${crypto.randomUUID()}.${allowedExt}`;
+        const { error: upErr } = await client.storage
+          .from(STORAGE_BUCKETS.attendanceEvidence)
+          .upload(storagePath, payload.proofFile, { contentType: mime, upsert: false });
+        if (upErr) {
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', upErr.message);
+          return { ok: false, error: upErr.message };
+        }
+        proofPath = storagePath;
+      }
+
+      const { data, error } = await client.rpc('record_attendance_check_in', {
+        p_lat: typeof payload.lat === 'number' ? payload.lat : null,
+        p_lng: typeof payload.lng === 'number' ? payload.lng : null,
+        p_accuracy_m: typeof payload.accuracyM === 'number' ? payload.accuracyM : null,
+        p_is_offsite: payload.isOffsite,
+        p_offsite_reason: nullableText(payload.offsiteReason),
+        p_proof_path: proofPath,
       });
-      if (error) toast('error', 'ลงเวลาเข้างานไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ลงเวลาเข้างานสำเร็จ');
+
+      if (error) {
+        toast('error', 'ลงเวลาเข้างานไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
       }
+
+      await refreshAllData();
+      const warning = (data as { warning?: string } | null)?.warning ?? undefined;
+      if (payload.isOffsite) {
+        toast('success', 'ส่งคำขอลงเวลานอกพื้นที่แล้ว', 'รอพี่เลี้ยงสถานประกอบการตรวจสอบอนุมัติ');
+      } else {
+        toast('success', 'ลงเวลาเข้างานสำเร็จ', warning);
+      }
+      return { ok: true, warning };
     },
-    [activeRound, currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast]
+    [currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast]
   );
 
   const checkOutAttendance = useCallback(
-    async (recordId: string, lat?: number, lng?: number) => {
+    async (
+      recordId: string,
+      lat?: number,
+      lng?: number,
+      accuracyM?: number
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
-      const rec = attendance.find((a) => a.id === recordId);
-      const nowIso = new Date().toISOString();
-      const net = calculateNetHours(rec?.checkInAt, nowIso, rec?.breakMinutes ?? 60);
-      const { error } = await client
-        .from('attendance_records')
-        .update({ check_out_at: nowIso, check_out_lat: lat ?? null, check_out_lng: lng ?? null, net_hours: net })
-        .eq('id', recordId);
-      if (error) toast('error', 'ลงเวลาออกงานไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ลงเวลาออกงานสำเร็จ');
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const check = requireUuid(recordId, 'รายการลงเวลา');
+      if (!check.ok) return { ok: false, error: check.error };
+
+      const { error } = await client.rpc('record_attendance_check_out', {
+        p_record_id: check.value,
+        p_lat: typeof lat === 'number' ? lat : null,
+        p_lng: typeof lng === 'number' ? lng : null,
+        p_accuracy_m: typeof accuracyM === 'number' ? accuracyM : null,
+      });
+      if (error) {
+        toast('error', 'ลงเวลาออกงานไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
       }
+      await refreshAllData();
+      toast('success', 'ลงเวลาออกงานสำเร็จ');
+      return { ok: true };
     },
-    [attendance, refreshAllData, requireClient, toast]
+    [refreshAllData, requireClient, toast]
+  );
+
+  const reviewOffsiteAttendance = useCallback(
+    async (
+      attendanceId: string,
+      decision: 'approved' | 'rejected',
+      note?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const check = requireUuid(attendanceId, 'รายการลงเวลา');
+      if (!check.ok) return { ok: false, error: check.error };
+      const { error } = await client.rpc('review_offsite_attendance', {
+        p_attendance_id: check.value,
+        p_decision: decision,
+        p_note: nullableText(note),
+      });
+      if (error) {
+        toast('error', 'บันทึกผลการพิจารณาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', decision === 'approved' ? 'อนุมัติการลงเวลานอกพื้นที่แล้ว' : 'ไม่อนุมัติการลงเวลานอกพื้นที่แล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
   );
 
   const submitAttendanceCorrection = useCallback(
@@ -2400,10 +2820,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!subject) return { ok: false, error: 'กรุณาระบุหัวข้อเรื่องร้องเรียน' };
       if (!description) return { ok: false, error: 'กรุณาระบุรายละเอียดของปัญหา' };
 
+      const reporterCheck = requireUuid(currentUser.id, 'รหัสผู้แจ้ง');
+      if (!reporterCheck.ok) {
+        toast('error', 'ส่งเรื่องร้องเรียนไม่สำเร็จ', reporterCheck.error);
+        return { ok: false, error: reporterCheck.error };
+      }
+
       const { data: created, error } = await client
         .from('tickets')
         .insert({
-          reporter_id: requireUuid(currentUser.id, 'รหัสผู้แจ้ง'),
+          reporter_id: reporterCheck.value,
           reporter_role: currentUser.role,
           subject,
           category: payload.category,
@@ -2648,6 +3074,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         currentUser,
         profiles,
         branches,
+        companyJoinRequests,
         rounds,
         studyGroups,
         centralSettings,
@@ -2692,6 +3119,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         getAccumulatedHours,
         hasAdminPerm,
         unreadNotificationCount,
+        pendingAdminTicketCount,
         login,
         register,
         logout,
@@ -2700,6 +3128,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         clearRecoveryMode,
         adminUpdateUserStatus,
         adminAddBranch,
+        submitCompanyRequest,
+        requestJoinCompany,
+        updateCompanyBranchLocation,
+        adminReviewCompanyBranch,
+        adminReviewCompanyJoinRequest,
         adminAddRound,
         adminCloseRound,
         adminAddStudyGroup,
@@ -2716,6 +3149,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         configureMentorSchedule,
         checkInAttendance,
         checkOutAttendance,
+        reviewOffsiteAttendance,
         submitAttendanceCorrection,
         reviewAttendanceCorrection,
         saveDailyLog,

@@ -170,6 +170,36 @@ export function AdminTicketsTab() {
         </div>
       )}
 
+      {/* Summary Header separating pending tickets from notifications */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl border border-[#E6EAF2] px-4 py-3">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <button
+            type="button"
+            onClick={() => setStatusFilter('all')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold cursor-pointer border transition-colors ${
+              statusFilter === 'all'
+                ? 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]'
+                : 'bg-white border-[#E6EAF2] text-[#334155] hover:bg-[#F8FAFC]'
+            }`}
+          >
+            ทั้งหมด <span className="font-mono tabular-nums">({tickets.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('pending')}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#FDF2F8] border border-[#FBCFE8] text-[#BE185D] font-semibold cursor-pointer"
+          >
+            เรื่องร้องเรียนใหม่ / รอรับเรื่อง{' '}
+            <span className="font-mono tabular-nums">
+              ({statusCounts.pending + statusCounts.reopened})
+            </span>
+          </button>
+        </div>
+        <span className="text-[11px] text-[#7A869A]">
+          จำนวนนี้แยกต่างหากจากตัวเลขกระดิ่งแจ้งเตือนที่ยังไม่ได้อ่าน
+        </span>
+      </div>
+
       {/* Status KPI Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
         {TICKET_STATUS_ORDER.map((status) => {

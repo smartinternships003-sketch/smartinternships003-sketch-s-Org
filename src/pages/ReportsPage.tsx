@@ -51,33 +51,43 @@ export function ReportsPage() {
 
   const buildRows = () => {
     if (reportType === 'attendance') {
-      return attendance.map((a) => ({
-        วันที่: a.workDate,
-        นักศึกษา: getProfileById(a.studentId)?.fullName ?? a.studentId,
-        กะการทำงาน: a.shiftType,
-        เวลาพัก_นาที: a.breakMinutes,
-        ชั่วโมงสุทธิ: a.netHours,
-        นอกพื้นที่: a.isOffsite ? 'ใช่' : 'ไม่',
-        สถานะ: a.status,
-      }));
+      return attendance.map((a) => {
+        const st = getProfileById(a.studentId);
+        return {
+          วันที่: a.workDate,
+          นักศึกษา: st?.fullName ?? a.studentId,
+          กลุ่มเรียน: st?.studyGroup ?? '',
+          กะการทำงาน: a.shiftType,
+          เวลาพัก_นาที: a.breakMinutes,
+          ชั่วโมงสุทธิ: a.netHours,
+          นอกพื้นที่: a.isOffsite ? 'ใช่' : 'ไม่',
+          สถานะ: a.status,
+        };
+      });
     }
     if (reportType === 'leave') {
-      return leaves.map((l) => ({
-        นักศึกษา: getProfileById(l.studentId)?.fullName ?? l.studentId,
-        ประเภท: l.leaveType === 'sick' ? 'ลาป่วย' : 'ลากิจ',
-        เริ่มวันที่: l.startDate,
-        ถึงวันที่: l.endDate,
-        เหตุผล: l.reason,
-        สถานะพี่เลี้ยง: l.mentorStatus,
-        ครูรับทราบ: l.teacherAcknowledged ? 'รับทราบแล้ว' : 'รอรับทราบ',
-      }));
+      return leaves.map((l) => {
+        const st = getProfileById(l.studentId);
+        return {
+          นักศึกษา: st?.fullName ?? l.studentId,
+          กลุ่มเรียน: st?.studyGroup ?? '',
+          ประเภท: l.leaveType === 'sick' ? 'ลาป่วย' : 'ลากิจ',
+          เริ่มวันที่: l.startDate,
+          ถึงวันที่: l.endDate,
+          เหตุผล: l.reason,
+          สถานะพี่เลี้ยง: l.mentorStatus,
+          ครูรับทราบ: l.teacherAcknowledged ? 'รับทราบแล้ว' : 'รอรับทราบ',
+        };
+      });
     }
     if (reportType === 'tasks') {
       return taskAssignments.map((ta) => {
         const task = tasks.find((t) => t.id === ta.taskId);
+        const st = getProfileById(ta.studentId);
         return {
           หัวข้องาน: task?.title ?? ta.taskId,
-          นักศึกษา: getProfileById(ta.studentId)?.fullName ?? ta.studentId,
+          นักศึกษา: st?.fullName ?? ta.studentId,
+          กลุ่มเรียน: st?.studyGroup ?? '',
           สถานะ: ta.status,
           จำนวนเวอร์ชันส่งงาน: ta.versions.length,
           คะแนนล่าสุด: ta.latestScore ?? 'ยังไม่ให้คะแนน',
@@ -86,23 +96,31 @@ export function ReportsPage() {
       });
     }
     if (reportType === 'evaluation') {
-      return evaluations.map((e) => ({
-        นักศึกษา: getProfileById(e.studentId)?.fullName ?? e.studentId,
-        ผู้ประเมิน: e.evaluatorRole === 'mentor' ? 'พี่เลี้ยง' : 'ครูนิเทศ',
-        คะแนนรวม: e.totalScore,
-        เต็ม: e.maxPossibleScore,
-        ร้อยละ: e.percentage,
-        ผลการประเมิน: e.resultLabel,
-      }));
+      return evaluations.map((e) => {
+        const st = getProfileById(e.studentId);
+        return {
+          นักศึกษา: st?.fullName ?? e.studentId,
+          กลุ่มเรียน: st?.studyGroup ?? '',
+          ผู้ประเมิน: e.evaluatorRole === 'mentor' ? 'พี่เลี้ยง' : 'ครูนิเทศ',
+          คะแนนรวม: e.totalScore,
+          เต็ม: e.maxPossibleScore,
+          ร้อยละ: e.percentage,
+          ผลการประเมิน: e.resultLabel,
+        };
+      });
     }
-    return supervisions.map((s) => ({
-      ครั้งที่: s.visitNumber,
-      นักศึกษา: getProfileById(s.studentId)?.fullName ?? s.studentId,
-      รูปแบบ: s.mode === 'online' ? 'ออนไลน์' : 'เข้าพบ',
-      วันเวลา: s.scheduledAt,
-      สถานะนักศึกษา: s.studentStatus,
-      สรุปผล: s.summary ?? 'ยังไม่บันทึกผล',
-    }));
+    return supervisions.map((s) => {
+      const st = getProfileById(s.studentId);
+      return {
+        ครั้งที่: s.visitNumber,
+        นักศึกษา: st?.fullName ?? s.studentId,
+        กลุ่มเรียน: st?.studyGroup ?? '',
+        รูปแบบ: s.mode === 'online' ? 'ออนไลน์' : 'เข้าพบ',
+        วันเวลา: s.scheduledAt,
+        สถานะนักศึกษา: s.studentStatus,
+        สรุปผล: s.summary ?? 'ยังไม่บันทึกผล',
+      };
+    });
   };
 
   const handleExportExcel = () => {
@@ -227,7 +245,7 @@ export function ReportsPage() {
               <tr className="bg-[#F8FAFC] border-y border-[#E6EAF2] text-[#334155]">
                 <th className="py-2.5 px-3 font-semibold">รหัส</th>
                 <th className="py-2.5 px-3 font-semibold">ชื่อ–นามสกุล</th>
-                <th className="py-2.5 px-3 font-semibold">สาขาวิชา / ระดับ</th>
+                <th className="py-2.5 px-3 font-semibold">สาขาวิชา / ระดับ / กลุ่มเรียน</th>
                 <th className="py-2.5 px-3 font-semibold text-right">ชั่วโมงสะสม</th>
                 <th className="py-2.5 px-3 font-semibold text-right">ร้อยละ</th>
               </tr>
@@ -241,7 +259,10 @@ export function ReportsPage() {
                   <tr key={s.id}>
                     <td className="py-2.5 px-3 font-mono tabular-nums">{s.studentCode}</td>
                     <td className="py-2.5 px-3 font-medium">{s.fullName}</td>
-                    <td className="py-2.5 px-3 text-[#5B677D]">{s.department} · {s.studyLevel}</td>
+                    <td className="py-2.5 px-3 text-[#5B677D]">
+                      {s.department} · {s.studyLevel}
+                      {s.studyGroup ? ` · ${s.studyGroup}` : ''}
+                    </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">{hrs} / {reqHrs}</td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-[#1D4ED8]">{pct}%</td>
                   </tr>

@@ -48,6 +48,7 @@ export const STORAGE_BUCKETS = {
   chatFiles: 'chat-files',
   documents: 'documents',
   ticketEvidence: 'ticket-evidence',
+  attendanceEvidence: 'attendance-evidence',
 } as const;
 
 export function validateUploadFile(file: File, allowedTypes?: string[]): string | null {

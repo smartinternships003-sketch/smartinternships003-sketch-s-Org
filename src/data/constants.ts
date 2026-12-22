@@ -82,6 +82,9 @@ export function calculateProfileCompletion(profile: {
   employeeCode?: string;
   academicPosition?: string;
   companyBranchId?: string;
+  companyNameInput?: string;
+  businessType?: string;
+  companyAddressInput?: string;
   jobTitle?: string;
 }): number {
   const checks: boolean[] = [
@@ -106,7 +109,13 @@ export function calculateProfileCompletion(profile: {
       Boolean(profile.academicPosition?.trim())
     );
   } else if (profile.role === 'mentor') {
-    checks.push(isValidUuid(profile.companyBranchId), Boolean(profile.jobTitle?.trim()));
+    const hasCompany = isValidUuid(profile.companyBranchId) || Boolean(profile.companyNameInput?.trim());
+    checks.push(
+      hasCompany,
+      Boolean(profile.jobTitle?.trim()),
+      Boolean(profile.businessType?.trim()),
+      Boolean(profile.companyAddressInput?.trim())
+    );
   } else {
     // Admin / Super Admin does NOT require companyBranchId, department, or roundId
     checks.push(Boolean(profile.employeeCode?.trim()));
