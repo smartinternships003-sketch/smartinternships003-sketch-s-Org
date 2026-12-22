@@ -19,7 +19,10 @@ import type {
   EvaluationCriterion,
   EvaluationRecord,
   InternshipRound,
+  LeaveMessage,
   LeaveRequest,
+  LeaveStatusHistoryItem,
+  LeaveType,
   MatchHistoryItem,
   MatchInviteCode,
   MatchRequest,
@@ -100,6 +103,8 @@ interface AppContextValue {
   tasks: TaskItem[];
   taskAssignments: TaskAssignment[];
   leaves: LeaveRequest[];
+  leaveMessages: LeaveMessage[];
+  leaveHistory: LeaveStatusHistoryItem[];
   evalCriteria: EvaluationCriterion[];
   evaluations: EvaluationRecord[];
   notifications: NotificationItem[];
@@ -236,9 +241,28 @@ interface AppContextValue {
   reviewTaskExtension: (assignmentId: string, status: ReviewStatus) => Promise<void>;
 
   // Leave
-  submitLeaveRequest: (payload: { leaveType: 'sick' | 'personal'; durationType: LeaveRequest['durationType']; startDate: string; endDate: string; reason: string; evidenceName?: string }) => Promise<void>;
-  mentorReviewLeave: (leaveId: string, status: ReviewStatus, note: string) => Promise<void>;
-  teacherAcknowledgeLeave: (leaveId: string) => Promise<void>;
+  submitLeaveRequest: (payload: {
+    leaveType: LeaveType;
+    durationType: LeaveRequest['durationType'];
+    startDate: string;
+    endDate: string;
+    reason: string;
+    contactInfo?: string;
+    file?: File | null;
+  }) => Promise<{ ok: boolean; leaveId?: string; error?: string }>;
+  updateOrCancelLeave: (
+    leaveId: string,
+    action: 'edit' | 'cancel',
+    payload?: { reason?: string; contactInfo?: string; note?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  mentorReviewLeave: (
+    leaveId: string,
+    status: 'approved' | 'rejected' | 'revision_requested',
+    note: string,
+    file?: File | null
+  ) => Promise<{ ok: boolean; error?: string }>;
+  teacherAcknowledgeLeave: (leaveId: string, comment?: string) => Promise<{ ok: boolean; error?: string }>;
+  addLeaveMessage: (leaveId: string, body: string, file?: File | null) => Promise<{ ok: boolean; error?: string }>;
 
   // Evaluation
   saveEvaluation: (payload: { studentId: string; evaluatorRole: 'mentor' | 'teacher'; scores: Record<string, number>; comments: string; signatureDataUrl?: string; finalize: boolean }) => Promise<void>;
@@ -336,6 +360,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [taskAssignments, setTaskAssignments] = useState<TaskAssignment[]>([]);
   const [leaves, setLeaves] = useState<LeaveRequest[]>([]);
+  const [leaveMessages, setLeaveMessages] = useState<LeaveMessage[]>([]);
+  const [leaveHistory, setLeaveHistory] = useState<LeaveStatusHistoryItem[]>([]);
   const [evalCriteria, setEvalCriteria] = useState<EvaluationCriterion[]>([]);
   const [evaluations, setEvaluations] = useState<EvaluationRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -423,6 +449,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTasks([]);
     setTaskAssignments([]);
     setLeaves([]);
+    setLeaveMessages([]);
+    setLeaveHistory([]);
     setEvalCriteria([]);
     setEvaluations([]);
     setNotifications([]);
@@ -978,18 +1006,71 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           mentorId: lv.mentor_id ? String(lv.mentor_id) : undefined,
           teacherId: lv.teacher_id ? String(lv.teacher_id) : undefined,
           roundId: String(lv.round_id),
-          leaveType: (lv.leave_type as 'sick' | 'personal') ?? 'sick',
+          leaveType: ((lv.leave_type as LeaveType) ?? 'sick'),
           durationType: (lv.duration_type as LeaveRequest['durationType']) ?? 'full_day',
           startDate: String(lv.start_date),
           endDate: String(lv.end_date),
           reason: String(lv.reason ?? ''),
-          evidenceName: lv.evidence_path ? String(lv.evidence_path) : undefined,
+          contactInfo: lv.contact_info ? String(lv.contact_info) : undefined,
+          leaveDays: lv.leave_days !== null && lv.leave_days !== undefined ? Number(lv.leave_days) : undefined,
+          leaveHours: lv.leave_hours !== null && lv.leave_hours !== undefined ? Number(lv.leave_hours) : undefined,
+          evidencePath: lv.evidence_path ? String(lv.evidence_path) : undefined,
+          evidenceName: lv.evidence_file_name
+            ? String(lv.evidence_file_name)
+            : lv.evidence_path
+            ? String(lv.evidence_path)
+            : undefined,
+          evidenceMimeType: lv.evidence_mime_type ? String(lv.evidence_mime_type) : undefined,
+          evidenceFileSize: lv.evidence_file_size ? Number(lv.evidence_file_size) : undefined,
           mentorStatus: (lv.mentor_status as ReviewStatus) ?? 'submitted',
           mentorNote: lv.mentor_note ? String(lv.mentor_note) : undefined,
+          mentorReviewedAt: lv.mentor_reviewed_at ? String(lv.mentor_reviewed_at) : undefined,
           teacherAcknowledged: Boolean(lv.teacher_acknowledged),
+          teacherAcknowledgedAt: lv.teacher_acknowledged_at ? String(lv.teacher_acknowledged_at) : undefined,
+          teacherComment: lv.teacher_comment ? String(lv.teacher_comment) : undefined,
+          isCancelled: Boolean(lv.is_cancelled),
+          cancelledAt: lv.cancelled_at ? String(lv.cancelled_at) : undefined,
+          hasAttendanceConflict: Boolean(lv.has_attendance_conflict),
+          conflictNote: lv.conflict_note ? String(lv.conflict_note) : undefined,
           createdAt: String(lv.created_at),
         }))
       );
+
+      // Load optional leave_messages & leave_status_history gracefully (works even before 0013 is run)
+      const [leaveMsgRes, leaveHistRes] = await Promise.all([
+        supabase.from('leave_messages').select('*').order('created_at', { ascending: true }),
+        supabase.from('leave_status_history').select('*').order('created_at', { ascending: true }),
+      ]);
+      if (!leaveMsgRes.error) {
+        setLeaveMessages(
+          (leaveMsgRes.data ?? []).map((m: Record<string, unknown>) => ({
+            id: String(m.id),
+            leaveId: String(m.leave_id),
+            senderId: String(m.sender_id),
+            senderRole: String(m.sender_role ?? ''),
+            body: String(m.body ?? ''),
+            attachmentPath: m.attachment_path ? String(m.attachment_path) : undefined,
+            attachmentName: m.attachment_name ? String(m.attachment_name) : undefined,
+            attachmentMime: m.attachment_mime ? String(m.attachment_mime) : undefined,
+            attachmentSize: m.attachment_size ? Number(m.attachment_size) : undefined,
+            createdAt: String(m.created_at),
+          }))
+        );
+      }
+      if (!leaveHistRes.error) {
+        setLeaveHistory(
+          (leaveHistRes.data ?? []).map((h: Record<string, unknown>) => ({
+            id: String(h.id),
+            leaveId: String(h.leave_id),
+            actorId: h.actor_id ? String(h.actor_id) : undefined,
+            eventType: String(h.event_type ?? ''),
+            oldStatus: h.old_status ? String(h.old_status) : undefined,
+            newStatus: h.new_status ? String(h.new_status) : undefined,
+            note: h.note ? String(h.note) : undefined,
+            createdAt: String(h.created_at),
+          }))
+        );
+      }
 
       setEvalCriteria(
         (critRes.data ?? []).map((c: Record<string, unknown>) => ({
@@ -1225,6 +1306,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'attendance_records' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_requests' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_messages' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_status_history' }, () => {
         refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
@@ -2559,64 +2649,246 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
-  // --- Leaves ---
-  const submitLeaveRequest = useCallback(
-    async (payload: { leaveType: 'sick' | 'personal'; durationType: LeaveRequest['durationType']; startDate: string; endDate: string; reason: string; evidenceName?: string }) => {
+  // --- Leaves (Strict RPC + Private Storage + Timeline + Replies) ---
+  const uploadLeaveEvidenceFile = useCallback(
+    async (file: File) => {
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) return;
-      const { error } = await client.from('leave_requests').insert({
-        student_id: currentUser.id,
-        mentor_id: nullableUuid(getActiveMentorMatch(currentUser.id)?.mentorId),
-        teacher_id: nullableUuid(getActiveTeacherMatch(currentUser.id)?.teacherId),
-        round_id: activeRound.id,
-        leave_type: payload.leaveType,
-        duration_type: payload.durationType,
-        start_date: payload.startDate,
-        end_date: payload.endDate,
-        reason: payload.reason,
-        evidence_path: nullableText(payload.evidenceName),
-      });
-      if (error) toast('error', 'ยื่นใบลาไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ยื่นใบลาเรียบร้อย');
+      if (!client || !currentUser) return { ok: false as const, error: 'กรุณาเข้าสู่ระบบก่อนอัปโหลดไฟล์' };
+      const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+      if (file.size > 5 * 1024 * 1024) {
+        return { ok: false as const, error: 'ขนาดไฟล์ต้องไม่เกิน 5 MB' };
       }
+      if (!allowed.includes(file.type)) {
+        return { ok: false as const, error: 'รองรับเฉพาะไฟล์รูปภาพ (JPG, PNG, WEBP) หรือ PDF เท่านั้น' };
+      }
+      const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
+      const path = `${currentUser.id}/${crypto.randomUUID()}.${ext}`;
+      const { error } = await client.storage
+        .from(STORAGE_BUCKETS.leaveEvidence)
+        .upload(path, file, { contentType: file.type, upsert: false });
+      if (error) return { ok: false as const, error: error.message };
+      return {
+        ok: true as const,
+        path,
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+      };
     },
-    [activeRound, currentUser, getActiveMentorMatch, getActiveTeacherMatch, refreshAllData, requireClient, toast]
+    [currentUser, requireClient]
+  );
+
+  const submitLeaveRequest = useCallback(
+    async (payload: {
+      leaveType: LeaveType;
+      durationType: LeaveRequest['durationType'];
+      startDate: string;
+      endDate: string;
+      reason: string;
+      contactInfo?: string;
+      file?: File | null;
+    }): Promise<{ ok: boolean; leaveId?: string; error?: string }> => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) {
+        const msg = !activeRound
+          ? 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน กรุณาติดต่อผู้ดูแลระบบ'
+          : 'กรุณาเข้าสู่ระบบก่อนยื่นใบลา';
+        toast('warning', 'ยังไม่สามารถยื่นใบลาได้', msg);
+        return { ok: false, error: msg };
+      }
+
+      const effectiveEnd = payload.durationType === 'full_day' ? payload.endDate : payload.startDate;
+      if (!payload.startDate || !effectiveEnd) {
+        const msg = 'กรุณาเลือกวันที่เริ่มลาและวันที่สิ้นสุดการลาให้ครบถ้วน';
+        toast('error', 'ข้อมูลไม่ครบถ้วน', msg);
+        return { ok: false, error: msg };
+      }
+      if (effectiveEnd < payload.startDate) {
+        const msg = 'วันที่สิ้นสุดการลาต้องไม่ก่อนวันที่เริ่มลา';
+        toast('error', 'ช่วงวันที่ไม่ถูกต้อง', msg);
+        return { ok: false, error: msg };
+      }
+      if (!payload.reason.trim()) {
+        const msg = 'กรุณาระบุเหตุผลการลา';
+        toast('error', 'ข้อมูลไม่ครบถ้วน', msg);
+        return { ok: false, error: msg };
+      }
+
+      let evidencePath: string | null = null;
+      let evidenceName: string | null = null;
+      let evidenceMime: string | null = null;
+      let evidenceSize: number | null = null;
+
+      if (payload.file) {
+        const up = await uploadLeaveEvidenceFile(payload.file);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        evidencePath = up.path;
+        evidenceName = up.name;
+        evidenceMime = up.mime;
+        evidenceSize = up.size;
+      }
+
+      const { data, error } = await client.rpc('submit_leave_request_secure', {
+        p_round_id: activeRound.id,
+        p_leave_type: payload.leaveType,
+        p_duration_type: payload.durationType,
+        p_start_date: payload.startDate,
+        p_end_date: effectiveEnd,
+        p_reason: payload.reason.trim(),
+        p_contact_info: nullableText(payload.contactInfo),
+        p_evidence_path: evidencePath,
+        p_evidence_file_name: evidenceName,
+        p_evidence_mime_type: evidenceMime,
+        p_evidence_file_size: evidenceSize,
+      });
+
+      if (error) {
+        toast('error', 'ยื่นใบลาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ยื่นใบลาเรียบร้อยแล้ว', 'ส่งการแจ้งเตือนไปยังพี่เลี้ยงและครูนิเทศแล้ว');
+      return { ok: true, leaveId: data ? String(data) : undefined };
+    },
+    [activeRound, currentUser, refreshAllData, requireClient, toast, uploadLeaveEvidenceFile]
+  );
+
+  const updateOrCancelLeave = useCallback(
+    async (
+      leaveId: string,
+      action: 'edit' | 'cancel',
+      payload?: { reason?: string; contactInfo?: string; note?: string }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('update_or_cancel_leave_secure', {
+        p_leave_id: leaveId,
+        p_action: action,
+        p_reason: nullableText(payload?.reason),
+        p_contact_info: nullableText(payload?.contactInfo),
+        p_note: nullableText(payload?.note),
+      });
+      if (error) {
+        toast('error', action === 'cancel' ? 'ยกเลิกใบลาไม่สำเร็จ' : 'แก้ไขใบลาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', action === 'cancel' ? 'ยกเลิกใบลาเรียบร้อยแล้ว' : 'อัปเดตใบลาและส่งพิจารณาใหม่แล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
   );
 
   const mentorReviewLeave = useCallback(
-    async (leaveId: string, status: ReviewStatus, note: string) => {
+    async (
+      leaveId: string,
+      status: 'approved' | 'rejected' | 'revision_requested',
+      note: string,
+      file?: File | null
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
-      const { error } = await client
-        .from('leave_requests')
-        .update({ mentor_status: status, mentor_note: note, mentor_reviewed_at: new Date().toISOString() })
-        .eq('id', leaveId);
-      if (error) toast('error', 'อัปเดตใบลาไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'อัปเดตสถานะใบลาเรียบร้อย');
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      let attPath: string | null = null;
+      let attName: string | null = null;
+      let attMime: string | null = null;
+      let attSize: number | null = null;
+      if (file) {
+        const up = await uploadLeaveEvidenceFile(file);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดเอกสารไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        attPath = up.path;
+        attName = up.name;
+        attMime = up.mime;
+        attSize = up.size;
       }
+
+      const { error } = await client.rpc('mentor_review_leave_secure', {
+        p_leave_id: leaveId,
+        p_status: status,
+        p_note: nullableText(note),
+        p_attachment_path: attPath,
+        p_attachment_name: attName,
+        p_attachment_mime: attMime,
+        p_attachment_size: attSize,
+      });
+      if (error) {
+        toast('error', 'พิจารณาใบลาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast(
+        'success',
+        status === 'approved'
+          ? 'อนุมัติใบลาเรียบร้อยแล้ว'
+          : status === 'rejected'
+          ? 'ไม่อนุมัติใบลาเรียบร้อยแล้ว'
+          : 'ส่งคำขอข้อมูลเพิ่มเติมแล้ว'
+      );
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast, uploadLeaveEvidenceFile]
+  );
+
+  const teacherAcknowledgeLeave = useCallback(
+    async (leaveId: string, comment?: string): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('teacher_acknowledge_leave_secure', {
+        p_leave_id: leaveId,
+        p_comment: nullableText(comment),
+      });
+      if (error) {
+        toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ครูนิเทศรับทราบใบลาเรียบร้อยแล้ว');
+      return { ok: true };
     },
     [refreshAllData, requireClient, toast]
   );
 
-  const teacherAcknowledgeLeave = useCallback(
-    async (leaveId: string) => {
+  const addLeaveMessage = useCallback(
+    async (leaveId: string, body: string, file?: File | null): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
-      const { error } = await client
-        .from('leave_requests')
-        .update({ teacher_acknowledged: true, teacher_acknowledged_at: new Date().toISOString() })
-        .eq('id', leaveId);
-      if (error) toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ครูนิเทศรับทราบใบลาเรียบร้อย');
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      let attPath: string | null = null;
+      let attName: string | null = null;
+      let attMime: string | null = null;
+      let attSize: number | null = null;
+      if (file) {
+        const up = await uploadLeaveEvidenceFile(file);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        attPath = up.path;
+        attName = up.name;
+        attMime = up.mime;
+        attSize = up.size;
       }
+      const { error } = await client.rpc('add_leave_message_secure', {
+        p_leave_id: leaveId,
+        p_body: body.trim(),
+        p_attachment_path: attPath,
+        p_attachment_name: attName,
+        p_attachment_mime: attMime,
+        p_attachment_size: attSize,
+      });
+      if (error) {
+        toast('error', 'ส่งข้อความไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ส่งข้อความตอบกลับเรียบร้อย');
+      return { ok: true };
     },
-    [refreshAllData, requireClient, toast]
+    [refreshAllData, requireClient, toast, uploadLeaveEvidenceFile]
   );
 
   // --- Evaluations ---
@@ -3146,6 +3418,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tasks,
         taskAssignments,
         leaves,
+        leaveMessages,
+        leaveHistory,
         evalCriteria,
         evaluations,
         notifications,
@@ -3218,8 +3492,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         reviewTaskSubmission,
         reviewTaskExtension,
         submitLeaveRequest,
+        updateOrCancelLeave,
         mentorReviewLeave,
         teacherAcknowledgeLeave,
+        addLeaveMessage,
         saveEvaluation,
         markAllNotificationsRead,
         markNotificationRead,

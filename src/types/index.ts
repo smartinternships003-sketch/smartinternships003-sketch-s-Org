@@ -288,21 +288,60 @@ export interface TaskAssignment {
   };
 }
 
+export type LeaveType = 'sick' | 'personal' | 'other';
+
 export interface LeaveRequest {
   id: string;
   studentId: string;
   mentorId?: string;
   teacherId?: string;
   roundId: string;
-  leaveType: 'sick' | 'personal';
+  leaveType: LeaveType;
   durationType: 'full_day' | 'half_day_morning' | 'half_day_afternoon';
   startDate: string;
   endDate: string;
   reason: string;
+  contactInfo?: string;
+  leaveDays?: number;
+  leaveHours?: number;
   evidenceName?: string;
+  evidencePath?: string;
+  evidenceMimeType?: string;
+  evidenceFileSize?: number;
   mentorStatus: ReviewStatus;
   mentorNote?: string;
+  mentorReviewedAt?: string;
   teacherAcknowledged: boolean;
+  teacherAcknowledgedAt?: string;
+  teacherComment?: string;
+  isCancelled?: boolean;
+  cancelledAt?: string;
+  hasAttendanceConflict?: boolean;
+  conflictNote?: string;
+  createdAt: string;
+}
+
+export interface LeaveMessage {
+  id: string;
+  leaveId: string;
+  senderId: string;
+  senderRole: string;
+  body: string;
+  attachmentPath?: string;
+  attachmentName?: string;
+  attachmentMime?: string;
+  attachmentSize?: number;
+  createdAt: string;
+}
+
+export interface LeaveStatusHistoryItem {
+  id: string;
+  leaveId: string;
+  actorId?: string;
+  eventType: string;
+  oldStatus?: string;
+  newStatus?: string;
+  note?: string;
   createdAt: string;
 }
 

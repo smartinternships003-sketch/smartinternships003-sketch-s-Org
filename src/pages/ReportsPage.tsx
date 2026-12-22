@@ -66,19 +66,22 @@ export function ReportsPage() {
       });
     }
     if (reportType === 'leave') {
-      return leaves.map((l) => {
-        const st = getProfileById(l.studentId);
-        return {
-          นักศึกษา: st?.fullName ?? l.studentId,
-          กลุ่มเรียน: st?.studyGroup ?? '',
-          ประเภท: l.leaveType === 'sick' ? 'ลาป่วย' : 'ลากิจ',
-          เริ่มวันที่: l.startDate,
-          ถึงวันที่: l.endDate,
-          เหตุผล: l.reason,
-          สถานะพี่เลี้ยง: l.mentorStatus,
-          ครูรับทราบ: l.teacherAcknowledged ? 'รับทราบแล้ว' : 'รอรับทราบ',
-        };
-      });
+      return leaves
+        .filter((l) => !l.isCancelled)
+        .map((l) => {
+          const st = getProfileById(l.studentId);
+          return {
+            นักศึกษา: st?.fullName ?? l.studentId,
+            กลุ่มเรียน: st?.studyGroup ?? '',
+            ประเภท:
+              l.leaveType === 'sick' ? 'ลาป่วย' : l.leaveType === 'other' ? 'ลาอื่น ๆ' : 'ลากิจ',
+            เริ่มวันที่: l.startDate,
+            ถึงวันที่: l.endDate,
+            เหตุผล: l.reason,
+            สถานะพี่เลี้ยง: l.mentorStatus,
+            ครูรับทราบ: l.teacherAcknowledged ? 'รับทราบแล้ว' : 'รอรับทราบ',
+          };
+        });
     }
     if (reportType === 'tasks') {
       return taskAssignments.map((ta) => {
