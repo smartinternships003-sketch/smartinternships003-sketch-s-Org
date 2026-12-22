@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Send, Paperclip, Megaphone, ShieldAlert, CheckCheck } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Send, Paperclip, Megaphone, ShieldAlert, CheckCheck, LifeBuoy, ArrowRight } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { ROLE_SHORT_LABELS, formatThaiDate, formatThaiTime } from '../data/constants';
 import { validateUploadFile } from '../lib/supabase';
@@ -7,6 +8,7 @@ import { PageHeader, StatusText } from '../components/ui/Common';
 import type { UserRole } from '../types';
 
 export function CommunicationPage() {
+  const navigate = useNavigate();
   const {
     currentUser,
     notifications,
@@ -171,19 +173,34 @@ export function CommunicationPage() {
             </button>
           </div>
           <div className="divide-y divide-[#E6EAF2]">
-            {notifications.map((n) => (
-              <div
-                key={n.id}
-                onClick={() => markNotificationRead(n.id)}
-                className={`p-4 cursor-pointer transition-colors ${n.isRead ? 'bg-white' : 'bg-[#EFF6FF]/60'}`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-[#172033]">{n.title}</span>
-                  <span className="text-[11px] text-[#7A869A]">{formatThaiDate(n.createdAt)}</span>
-                </div>
-                <p className="text-xs text-[#5B677D] mt-0.5">{n.body}</p>
-              </div>
-            ))}
+            {notifications.length === 0 ? (
+              <p className="py-10 text-center text-xs text-[#7A869A]">ยังไม่มีการแจ้งเตือนในขณะนี้</p>
+            ) : (
+              notifications.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  onClick={() => {
+                    markNotificationRead(n.id);
+                    if (n.linkPath) {
+                      navigate(n.linkPath);
+                    }
+                  }}
+                  className={`w-full text-left p-4 cursor-pointer transition-colors hover:bg-[#F8FAFC] ${n.isRead ? 'bg-white' : 'bg-[#EFF6FF]/60'}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-[#172033]">{n.title}</span>
+                    <span className="text-[11px] text-[#7A869A]">{formatThaiDate(n.createdAt)}</span>
+                  </div>
+                  <p className="text-xs text-[#5B677D] mt-0.5">{n.body}</p>
+                  {n.linkPath && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#2563EB] mt-1">
+                      เปิดดูรายการ <ArrowRight size={12} />
+                    </span>
+                  )}
+                </button>
+              ))
+            )}
           </div>
         </div>
       )}
@@ -232,7 +249,26 @@ export function CommunicationPage() {
 
       {/* Confidential Issue / Complaint Reporting */}
       {tab === 'confidential' && (
-        <div className="grid lg:grid-cols-2 gap-6">
+        <div className="space-y-4">
+          <div className="rounded-xl border border-[#BFDBFE] bg-gradient-to-r from-[#EFF6FF] to-[#FDF2F8] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <LifeBuoy size={18} className="text-[#2563EB] shrink-0 mt-0.5" />
+              <div>
+                <p className="text-sm font-semibold text-[#172033]">ระบบร้องเรียนและแจ้งปัญหาแบบตอบกลับ 2 ทาง (แนะนำ)</p>
+                <p className="text-xs text-[#5B677D]">
+                  ส่งรูปภาพหลักฐานได้หลายรูป ติดตามสถานะ สนทนากับผู้ดูแลระบบ และตรวจสอบผลการแก้ไขได้แบบเรียลไทม์
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/tickets')}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              เปิดระบบร้องเรียน <ArrowRight size={14} />
+            </button>
+          </div>
+          <div className="grid lg:grid-cols-2 gap-6">
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -301,6 +337,7 @@ export function CommunicationPage() {
                   </div>
                 ))}
             </div>
+          </div>
           </div>
         </div>
       )}

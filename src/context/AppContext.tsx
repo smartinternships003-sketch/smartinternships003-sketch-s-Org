@@ -1,6 +1,9 @@
 import React, { createContext, useContext, useState, useCallback, useMemo, useEffect } from 'react';
 import type {
   AccountStatus,
+  AdminPermissionKey,
+  AdminPermissionRecord,
+  AdminRoleHistoryItem,
   Announcement,
   AttendanceCorrection,
   AttendanceRecord,
@@ -30,12 +33,16 @@ import type {
   TaskAssignment,
   TaskItem,
   TeacherMatch,
+  Ticket,
+  TicketCategory,
+  TicketStatus,
   ToastMessage,
   UserRole,
 } from '../types';
 import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { isValidUuid, nullableText, nullableUuid, requireUuid } from '../lib/uuid';
+import { uploadTicketEvidenceImages } from '../lib/tickets';
 
 interface RegisterPayload {
   email: string;
@@ -99,6 +106,13 @@ interface AppContextValue {
   supervisions: SupervisionItem[];
   checklist: DocumentChecklistItem[];
   auditLogs: AuditLogItem[];
+  ticketsReady: boolean | null;
+  tickets: Ticket[];
+  myAdminPermissions: AdminPermissionKey[];
+  isAdminDelegate: boolean;
+  canAccessAdminPanel: boolean;
+  adminPermissionsList: AdminPermissionRecord[];
+  adminRoleHistory: AdminRoleHistoryItem[];
   toasts: ToastMessage[];
 
   // Helpers
@@ -110,6 +124,7 @@ interface AppContextValue {
   getActiveMentorMatch: (studentId: string) => MentorMatch | undefined;
   getActiveTeacherMatch: (studentId: string) => TeacherMatch | undefined;
   getAccumulatedHours: (studentId: string) => number;
+  hasAdminPerm: (key: AdminPermissionKey) => boolean;
   unreadNotificationCount: number;
 
   // Auth & Profile
@@ -180,6 +195,42 @@ interface AppContextValue {
   scheduleSupervision: (payload: { studentId: string; mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }) => Promise<void>;
   respondSupervision: (id: string, status: 'confirmed' | 'reschedule_requested', note?: string) => Promise<void>;
   recordSupervisionResult: (id: string, summary: string, strengths: string, recommendations: string, evidenceNames: string[]) => Promise<void>;
+
+  // Support Tickets & Granular Admin Management
+  refreshTickets: () => Promise<void>;
+  refreshAdminPermissions: () => Promise<void>;
+  createTicket: (payload: {
+    subject: string;
+    category: TicketCategory;
+    description: string;
+    files?: File[];
+    onUploadProgress?: (current: number, total: number, fileName: string) => void;
+  }) => Promise<{ ok: boolean; ticketId?: string; ticketNumber?: string; error?: string; uploadErrors?: string[] }>;
+  sendTicketMessage: (payload: {
+    ticketId: string;
+    body: string;
+    messageType?: 'reply' | 'info_request' | 'reopen';
+    files?: File[];
+    onUploadProgress?: (current: number, total: number, fileName: string) => void;
+  }) => Promise<{ ok: boolean; messageId?: string; error?: string; uploadErrors?: string[] }>;
+  transitionTicketStatus: (payload: {
+    ticketId: string;
+    newStatus: TicketStatus;
+    assignedAdminId?: string | null;
+    note?: string;
+    problemSummary?: string;
+    solutionDetails?: string;
+    resolutionMessage?: string;
+    files?: File[];
+    onUploadProgress?: (current: number, total: number, fileName: string) => void;
+  }) => Promise<{ ok: boolean; error?: string; uploadErrors?: string[] }>;
+  assignTicketAdmin: (ticketId: string, assignedAdminId: string | null) => Promise<{ ok: boolean; error?: string }>;
+  grantAdminPermissions: (
+    targetUserId: string,
+    permissions: AdminPermissionKey[],
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  revokeAdminPermissions: (targetUserId: string, note?: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -231,6 +282,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [supervisions, setSupervisions] = useState<SupervisionItem[]>([]);
   const [checklist, setChecklist] = useState<DocumentChecklistItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [ticketsReady, setTicketsReady] = useState<boolean | null>(null);
+  const [tickets, setTickets] = useState<Ticket[]>([]);
+  const [myAdminPermissions, setMyAdminPermissions] = useState<AdminPermissionKey[]>([]);
+  const [isAdminDelegate, setIsAdminDelegate] = useState(false);
+  const [adminPermissionsList, setAdminPermissionsList] = useState<AdminPermissionRecord[]>([]);
+  const [adminRoleHistory, setAdminRoleHistory] = useState<AdminRoleHistoryItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const toast = useCallback((type: ToastMessage['type'], title: string, description?: string) => {
@@ -311,6 +368,119 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setSupervisions([]);
     setChecklist([]);
     setAuditLogs([]);
+    setTicketsReady(null);
+    setTickets([]);
+    setMyAdminPermissions([]);
+    setIsAdminDelegate(false);
+    setAdminPermissionsList([]);
+    setAdminRoleHistory([]);
+  }, []);
+
+  const mapTicketRow = (t: Record<string, unknown>): Ticket => ({
+    id: String(t.id),
+    ticketNumber: String(t.ticket_number ?? ''),
+    reporterId: String(t.reporter_id),
+    reporterRole: (t.reporter_role as UserRole) ?? 'student',
+    subject: String(t.subject ?? ''),
+    category: (t.category as TicketCategory) ?? 'อื่น ๆ',
+    description: String(t.description ?? ''),
+    status: (t.status as TicketStatus) ?? 'pending',
+    assignedAdminId: t.assigned_admin_id ? String(t.assigned_admin_id) : undefined,
+    problemSummary: t.problem_summary ? String(t.problem_summary) : undefined,
+    solutionDetails: t.solution_details ? String(t.solution_details) : undefined,
+    resolutionMessage: t.resolution_message ? String(t.resolution_message) : undefined,
+    resolvedAt: t.resolved_at ? String(t.resolved_at) : undefined,
+    resolvedBy: t.resolved_by ? String(t.resolved_by) : undefined,
+    closedAt: t.closed_at ? String(t.closed_at) : undefined,
+    closedBy: t.closed_by ? String(t.closed_by) : undefined,
+    reopenedAt: t.reopened_at ? String(t.reopened_at) : undefined,
+    lastMessageAt: String(t.last_message_at ?? t.updated_at ?? t.created_at),
+    createdAt: String(t.created_at),
+    updatedAt: String(t.updated_at ?? t.created_at),
+  });
+
+  const isMissingTableError = (err: { code?: string; message?: string } | null | undefined) => {
+    if (!err) return false;
+    const code = err.code || '';
+    const msg = err.message || '';
+    return (
+      code === 'PGRST205' ||
+      code === 'PGRST202' ||
+      code === '42P01' ||
+      msg.includes('schema cache') ||
+      msg.includes('does not exist')
+    );
+  };
+
+  const refreshTickets = useCallback(async () => {
+    if (!supabase) return;
+    const { data, error } = await supabase
+      .from('tickets')
+      .select('*')
+      .order('last_message_at', { ascending: false });
+    if (error) {
+      if (isMissingTableError(error)) setTicketsReady(false);
+      return;
+    }
+    setTicketsReady(true);
+    setTickets((data ?? []).map((row) => mapTicketRow(row as Record<string, unknown>)));
+  }, []);
+
+  const refreshAdminPermissions = useCallback(async () => {
+    if (!supabase) return;
+    const [myRes, listRes, histRes] = await Promise.all([
+      supabase.rpc('get_my_admin_permissions'),
+      supabase.from('admin_permissions').select('*').order('granted_at', { ascending: false }),
+      supabase.from('admin_role_history').select('*').order('created_at', { ascending: false }).limit(100),
+    ]);
+
+    if (myRes.error && isMissingTableError(myRes.error)) {
+      setMyAdminPermissions([]);
+      setIsAdminDelegate(false);
+      setAdminPermissionsList([]);
+      setAdminRoleHistory([]);
+      return;
+    }
+
+    if (myRes.data && typeof myRes.data === 'object') {
+      const d = myRes.data as { is_super_admin?: boolean; is_admin_delegate?: boolean; permissions?: unknown };
+      const perms = Array.isArray(d.permissions) ? (d.permissions as AdminPermissionKey[]) : [];
+      setMyAdminPermissions(perms);
+      setIsAdminDelegate(Boolean(d.is_admin_delegate));
+    }
+
+    if (!listRes.error) {
+      setAdminPermissionsList(
+        (listRes.data ?? []).map((ap: Record<string, unknown>) => ({
+          userId: String(ap.user_id),
+          permissions: Array.isArray(ap.permissions) ? (ap.permissions as AdminPermissionKey[]) : [],
+          isActive: Boolean(ap.is_active),
+          grantedBy: ap.granted_by ? String(ap.granted_by) : undefined,
+          grantedAt: String(ap.granted_at),
+          revokedBy: ap.revoked_by ? String(ap.revoked_by) : undefined,
+          revokedAt: ap.revoked_at ? String(ap.revoked_at) : undefined,
+          note: ap.note ? String(ap.note) : undefined,
+          updatedAt: String(ap.updated_at ?? ap.granted_at),
+        }))
+      );
+    }
+
+    if (!histRes.error) {
+      setAdminRoleHistory(
+        (histRes.data ?? []).map((h: Record<string, unknown>) => ({
+          id: String(h.id),
+          targetUserId: String(h.target_user_id),
+          actorId: h.actor_id ? String(h.actor_id) : undefined,
+          action: (h.action as AdminRoleHistoryItem['action']) ?? 'granted',
+          previousPermissions: Array.isArray(h.previous_permissions)
+            ? (h.previous_permissions as AdminPermissionKey[])
+            : [],
+          newPermissions: Array.isArray(h.new_permissions) ? (h.new_permissions as AdminPermissionKey[]) : [],
+          note: h.note ? String(h.note) : undefined,
+          createdAt: String(h.created_at),
+        }))
+      );
+    }
   }, []);
 
   const refreshAllData = useCallback(async () => {
@@ -711,6 +881,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           isRead: Boolean(n.is_read),
           createdAt: String(n.created_at),
           linkPath: n.link_path ? String(n.link_path) : undefined,
+          ticketId: n.ticket_id ? String(n.ticket_id) : undefined,
+          eventType: n.event_type ? String(n.event_type) : undefined,
         }))
       );
 
@@ -810,7 +982,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           actorName: pName(a.actor_id) || 'ระบบ',
           action: String(a.action),
           tableName: String(a.table_name),
-          summary: `${a.action} (${a.table_name})`,
+          summary: a.summary ? String(a.summary) : `${a.action} (${a.table_name})`,
           createdAt: String(a.created_at),
         }))
       );
@@ -824,10 +996,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           defaultRequiredHours: Number(v.default_required_hours ?? 320),
         });
       }
+
+      // Gracefully load migration 0008 tables so missing 0008 doesn't break core dashboard
+      await Promise.all([refreshTickets(), refreshAdminPermissions()]);
     } finally {
       setIsLoadingData(false);
     }
-  }, []);
+  }, [refreshAdminPermissions, refreshTickets]);
 
   // Boot Supabase session & auth state listener
   useEffect(() => {
@@ -857,7 +1032,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => sub.subscription.unsubscribe();
   }, [checkSuperAdminExists, refreshAllData, resetAllState]);
 
-  // Realtime subscriptions for notifications & chat messages
+  // Realtime subscriptions for notifications, chat messages, tickets & admin permissions
   useEffect(() => {
     const client = supabase;
     if (!client || !isAuthenticated) return;
@@ -869,11 +1044,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, () => {
         refreshAllData();
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
+        refreshTickets();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
+        refreshAdminPermissions();
+      })
       .subscribe();
     return () => {
       client.removeChannel(channel);
     };
-  }, [isAuthenticated, refreshAllData]);
+  }, [isAuthenticated, refreshAdminPermissions, refreshAllData, refreshTickets]);
 
   const activeRound = useMemo(() => rounds.find((r) => !r.isClosed) ?? rounds[0] ?? null, [rounds]);
   const currentUser = useMemo(
@@ -909,6 +1090,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [attendance, activeRound]
   );
+
+  const hasAdminPerm = useCallback(
+    (key: AdminPermissionKey): boolean => {
+      if (!currentUser) return false;
+      if (currentUser.isSuperAdmin && currentUser.accountStatus === 'approved' && currentUser.emailVerified) {
+        return true;
+      }
+      if (myAdminPermissions.includes(key)) return true;
+      // Fallback before migration 0008 is applied so existing verified admin keeps access
+      if (
+        ticketsReady === false &&
+        currentUser.role === 'admin' &&
+        currentUser.accountStatus === 'approved' &&
+        currentUser.emailVerified
+      ) {
+        return true;
+      }
+      return false;
+    },
+    [currentUser, myAdminPermissions, ticketsReady]
+  );
+
+  const canAccessAdminPanel = useMemo(() => {
+    if (!currentUser) return false;
+    return (
+      Boolean(currentUser.isSuperAdmin) ||
+      currentUser.role === 'admin' ||
+      myAdminPermissions.length > 0
+    );
+  }, [currentUser, myAdminPermissions]);
 
   const unreadNotificationCount = useMemo(() => {
     if (!currentUser) return 0;
@@ -2157,6 +2368,259 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
+  // --- Support Tickets & Granular Admin Permissions Actions ---
+  const createTicket = useCallback(
+    async (payload: {
+      subject: string;
+      category: TicketCategory;
+      description: string;
+      files?: File[];
+      onUploadProgress?: (current: number, total: number, fileName: string) => void;
+    }) => {
+      const client = requireClient();
+      if (!client || !currentUser) {
+        return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนส่งเรื่องร้องเรียน' };
+      }
+      const subject = payload.subject.trim();
+      const description = payload.description.trim();
+      if (!subject) return { ok: false, error: 'กรุณาระบุหัวข้อเรื่องร้องเรียน' };
+      if (!description) return { ok: false, error: 'กรุณาระบุรายละเอียดของปัญหา' };
+
+      const { data: created, error } = await client
+        .from('tickets')
+        .insert({
+          reporter_id: requireUuid(currentUser.id, 'รหัสผู้แจ้ง'),
+          reporter_role: currentUser.role,
+          subject,
+          category: payload.category,
+          description,
+        })
+        .select('id, ticket_number')
+        .single();
+
+      if (error || !created) {
+        const msg = isMissingTableError(error)
+          ? 'ยังไม่ได้ติดตั้งตารางระบบร้องเรียน (กรุณารัน supabase/migrations/0008_tickets_and_admin_permissions.sql)'
+          : error?.message || 'ไม่สามารถบันทึกเรื่องร้องเรียนได้';
+        toast('error', 'ส่งเรื่องร้องเรียนไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      const ticketId = String(created.id);
+      const ticketNumber = String(created.ticket_number ?? '');
+      let uploadErrors: string[] = [];
+
+      if (payload.files && payload.files.length > 0) {
+        const uploadRes = await uploadTicketEvidenceImages({
+          ticketId,
+          userId: currentUser.id,
+          messageId: null,
+          files: payload.files,
+          onProgress: payload.onUploadProgress,
+        });
+        if (uploadRes.failed.length > 0) {
+          uploadErrors = uploadRes.failed.map((f) => `${f.fileName}: ${f.error}`);
+          toast(
+            'warning',
+            `ส่งเรื่อง ${ticketNumber} แล้ว แต่มีบางรูปอัปโหลดไม่สำเร็จ`,
+            uploadErrors.join(' · ')
+          );
+        }
+      }
+
+      await refreshTickets();
+      if (uploadErrors.length === 0) {
+        toast('success', `ส่งเรื่องร้องเรียนสำเร็จ (${ticketNumber})`);
+      }
+      return { ok: true, ticketId, ticketNumber, uploadErrors };
+    },
+    [currentUser, refreshTickets, requireClient, toast]
+  );
+
+  const sendTicketMessage = useCallback(
+    async (payload: {
+      ticketId: string;
+      body: string;
+      messageType?: 'reply' | 'info_request' | 'reopen';
+      files?: File[];
+      onUploadProgress?: (current: number, total: number, fileName: string) => void;
+    }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนส่งข้อความ' };
+      const cleanBody = payload.body.trim();
+      const files = payload.files ?? [];
+      if (!cleanBody && files.length === 0) {
+        return { ok: false, error: 'กรุณาพิมพ์ข้อความหรือแนบรูปภาพอย่างน้อย 1 อย่าง' };
+      }
+      if (!isValidUuid(payload.ticketId)) {
+        return { ok: false, error: 'รหัสเรื่องร้องเรียนไม่ถูกต้อง' };
+      }
+
+      const { data: msgRow, error } = await client
+        .from('ticket_messages')
+        .insert({
+          ticket_id: payload.ticketId,
+          sender_id: currentUser.id,
+          message_type: payload.messageType ?? 'reply',
+          body: cleanBody,
+        })
+        .select('id')
+        .single();
+
+      if (error || !msgRow) {
+        const msg = error?.message || 'ไม่สามารถส่งข้อความได้';
+        toast('error', 'ส่งข้อความไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      const messageId = String(msgRow.id);
+      let uploadErrors: string[] = [];
+
+      if (files.length > 0) {
+        const uploadRes = await uploadTicketEvidenceImages({
+          ticketId: payload.ticketId,
+          userId: currentUser.id,
+          messageId,
+          files,
+          onProgress: payload.onUploadProgress,
+        });
+        if (uploadRes.failed.length > 0) {
+          uploadErrors = uploadRes.failed.map((f) => `${f.fileName}: ${f.error}`);
+          toast('warning', 'ส่งข้อความแล้ว แต่มีบางรูปอัปโหลดไม่สำเร็จ', uploadErrors.join(' · '));
+        }
+      }
+
+      await refreshTickets();
+      return { ok: true, messageId, uploadErrors };
+    },
+    [currentUser, refreshTickets, requireClient, toast]
+  );
+
+  const transitionTicketStatus = useCallback(
+    async (payload: {
+      ticketId: string;
+      newStatus: TicketStatus;
+      assignedAdminId?: string | null;
+      note?: string;
+      problemSummary?: string;
+      solutionDetails?: string;
+      resolutionMessage?: string;
+      files?: File[];
+      onUploadProgress?: (current: number, total: number, fileName: string) => void;
+    }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนดำเนินการ' };
+      if (!isValidUuid(payload.ticketId)) return { ok: false, error: 'รหัสเรื่องร้องเรียนไม่ถูกต้อง' };
+
+      const { data: msgIdData, error } = await client.rpc('transition_ticket_status', {
+        p_ticket_id: payload.ticketId,
+        p_new_status: payload.newStatus,
+        p_assigned_admin_id: nullableUuid(payload.assignedAdminId),
+        p_note: nullableText(payload.note),
+        p_problem_summary: nullableText(payload.problemSummary),
+        p_solution_details: nullableText(payload.solutionDetails),
+        p_resolution_message: nullableText(payload.resolutionMessage),
+      });
+
+      if (error) {
+        toast('error', 'อัปเดตสถานะไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+
+      let uploadErrors: string[] = [];
+      const files = payload.files ?? [];
+      if (files.length > 0) {
+        const messageId = typeof msgIdData === 'string' && isValidUuid(msgIdData) ? msgIdData : null;
+        const uploadRes = await uploadTicketEvidenceImages({
+          ticketId: payload.ticketId,
+          userId: currentUser.id,
+          messageId,
+          files,
+          onProgress: payload.onUploadProgress,
+        });
+        if (uploadRes.failed.length > 0) {
+          uploadErrors = uploadRes.failed.map((f) => `${f.fileName}: ${f.error}`);
+          toast('warning', 'บันทึกสถานะแล้ว แต่มีบางรูปอัปโหลดไม่สำเร็จ', uploadErrors.join(' · '));
+        }
+      }
+
+      await refreshTickets();
+      return { ok: true, uploadErrors };
+    },
+    [currentUser, refreshTickets, requireClient, toast]
+  );
+
+  const assignTicketAdmin = useCallback(
+    async (ticketId: string, assignedAdminId: string | null) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      if (!isValidUuid(ticketId)) return { ok: false, error: 'รหัสเรื่องร้องเรียนไม่ถูกต้อง' };
+
+      const { error } = await client.rpc('assign_ticket_admin', {
+        p_ticket_id: ticketId,
+        p_assigned_admin_id: nullableUuid(assignedAdminId),
+      });
+
+      if (error) {
+        toast('error', 'มอบหมายผู้รับผิดชอบไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+
+      await refreshTickets();
+      toast('success', 'มอบหมายผู้รับผิดชอบเรียบร้อยแล้ว');
+      return { ok: true };
+    },
+    [refreshTickets, requireClient, toast]
+  );
+
+  const grantAdminPermissions = useCallback(
+    async (targetUserId: string, permissions: AdminPermissionKey[], note?: string) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      if (!isValidUuid(targetUserId)) return { ok: false, error: 'รหัสผู้ใช้งานไม่ถูกต้อง' };
+      if (permissions.length === 0) return { ok: false, error: 'กรุณาเลือกสิทธิ์อย่างน้อย 1 รายการ' };
+
+      const { error } = await client.rpc('grant_or_update_admin_permissions', {
+        p_target_user_id: targetUserId,
+        p_permissions: permissions,
+        p_note: nullableText(note),
+      });
+
+      if (error) {
+        toast('error', 'บันทึกสิทธิ์ผู้ดูแลระบบไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+
+      await refreshAllData();
+      toast('success', 'บันทึกสิทธิ์ผู้ดูแลระบบเรียบร้อยแล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const revokeAdminPermissions = useCallback(
+    async (targetUserId: string, note?: string) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      if (!isValidUuid(targetUserId)) return { ok: false, error: 'รหัสผู้ใช้งานไม่ถูกต้อง' };
+
+      const { error } = await client.rpc('revoke_admin_permissions', {
+        p_target_user_id: targetUserId,
+        p_note: nullableText(note),
+      });
+
+      if (error) {
+        toast('error', 'ถอดถอนสิทธิ์ไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+
+      await refreshAllData();
+      toast('success', 'ถอดถอนสิทธิ์ผู้ดูแลระบบแล้ว', 'บัญชีและประวัติการฝึกงานของผู้ใช้ยังคงอยู่ตามปกติ');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
   return (
     <AppContext.Provider
       value={{
@@ -2195,6 +2659,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         supervisions,
         checklist,
         auditLogs,
+        ticketsReady,
+        tickets,
+        myAdminPermissions,
+        isAdminDelegate,
+        canAccessAdminPanel,
+        adminPermissionsList,
+        adminRoleHistory,
         toasts,
         toast,
         dismissToast,
@@ -2204,6 +2675,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         getActiveMentorMatch,
         getActiveTeacherMatch,
         getAccumulatedHours,
+        hasAdminPerm,
         unreadNotificationCount,
         login,
         register,
@@ -2252,6 +2724,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         scheduleSupervision,
         respondSupervision,
         recordSupervisionResult,
+        refreshTickets,
+        refreshAdminPermissions,
+        createTicket,
+        sendTicketMessage,
+        transitionTicketStatus,
+        assignTicketAdmin,
+        grantAdminPermissions,
+        revokeAdminPermissions,
       }}
     >
       {children}

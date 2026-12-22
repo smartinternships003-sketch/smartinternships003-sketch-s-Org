@@ -34,6 +34,8 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
 
 export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict bucket limit
 
+export const TICKET_EVIDENCE_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per image for ticket-evidence bucket
+
 export const STORAGE_BUCKETS = {
   avatars: 'avatars',
   attendanceProofs: 'attendance-proofs',
@@ -45,6 +47,7 @@ export const STORAGE_BUCKETS = {
   signatures: 'signatures',
   chatFiles: 'chat-files',
   documents: 'documents',
+  ticketEvidence: 'ticket-evidence',
 } as const;
 
 export function validateUploadFile(file: File, allowedTypes?: string[]): string | null {

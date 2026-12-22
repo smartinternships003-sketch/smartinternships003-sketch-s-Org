@@ -22,12 +22,18 @@ import { EvaluationPage } from './pages/EvaluationPage';
 import { CommunicationPage } from './pages/CommunicationPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { AdminPage } from './pages/AdminPage';
+import { TicketsPage } from './pages/TicketsPage';
+import { TicketDetailPage } from './pages/TicketDetailPage';
 
 const MIGRATION_FILES = [
   'supabase/migrations/0001_initial_schema.sql',
   'supabase/migrations/0002_rls_and_storage.sql',
   'supabase/migrations/0003_triggers_and_realtime.sql',
   'supabase/migrations/0004_has_super_admin_rpc.sql',
+  'supabase/migrations/0005_grants_authenticated.sql',
+  'supabase/migrations/0006_fix_signup_and_email_confirm_triggers.sql',
+  'supabase/migrations/0007_profile_uuid_safety.sql',
+  'supabase/migrations/0008_tickets_and_admin_permissions.sql',
 ];
 
 class ErrorBoundary extends React.Component<
@@ -168,6 +174,8 @@ function AppRoutes() {
           <Route path="/supervision" element={<SupervisionPage />} />
           <Route path="/evaluation" element={<EvaluationPage />} />
           <Route path="/communication" element={<CommunicationPage />} />
+          <Route path="/tickets" element={<TicketsPage />} />
+          <Route path="/tickets/:ticketId" element={<TicketDetailPage />} />
           <Route path="/reports" element={<ReportsPage />} />
           <Route path="/admin" element={<AdminPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

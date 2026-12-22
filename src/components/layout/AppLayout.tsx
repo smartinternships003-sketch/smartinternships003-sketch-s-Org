@@ -18,17 +18,17 @@ import {
   Menu,
   X,
   GraduationCap,
+  LifeBuoy,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { COLLEGE_NAME_TH, ROLE_SHORT_LABELS } from '../../data/constants';
 import { UserAvatar, VerifiedBadge } from '../ui/Common';
-import type { UserRole } from '../../types';
 
 interface NavEntry {
   to: string;
   label: string;
   icon: React.ComponentType<{ size?: number; className?: string }>;
-  roles?: UserRole[];
+  adminOnly?: boolean;
 }
 
 const NAV_ITEMS: NavEntry[] = [
@@ -41,13 +41,21 @@ const NAV_ITEMS: NavEntry[] = [
   { to: '/supervision', label: 'การนิเทศ', icon: MapPin },
   { to: '/evaluation', label: 'ประเมินผล', icon: Award },
   { to: '/communication', label: 'แจ้งเตือนและแชต', icon: MessageSquare },
+  { to: '/tickets', label: 'ร้องเรียน / แจ้งปัญหา', icon: LifeBuoy },
   { to: '/reports', label: 'รายงานและเอกสาร', icon: FileBarChart2 },
-  { to: '/admin', label: 'ผู้ดูแลระบบ', icon: ShieldCheck, roles: ['admin'] },
+  { to: '/admin', label: 'ผู้ดูแลระบบ', icon: ShieldCheck, adminOnly: true },
   { to: '/profile', label: 'โปรไฟล์และการยืนยัน', icon: UserCircle2 },
 ];
 
 export function AppLayout({ children }: { children: React.ReactNode }) {
-  const { currentUser, logout, unreadNotificationCount, activeRound } = useApp();
+  const {
+    currentUser,
+    logout,
+    unreadNotificationCount,
+    activeRound,
+    canAccessAdminPanel,
+    isAdminDelegate,
+  } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
@@ -55,7 +63,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   if (!currentUser) return null;
 
   const visibleNav = NAV_ITEMS.filter(
-    (item) => !item.roles || item.roles.includes(currentUser.role)
+    (item) => !item.adminOnly || canAccessAdminPanel
   );
 
   const bottomNav = [
@@ -120,7 +128,11 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
             </div>
             <p className="text-[11px] text-[#5B677D] truncate">
               {ROLE_SHORT_LABELS[currentUser.role]}
-              {currentUser.isSuperAdmin ? ' · Super Admin' : ''}
+              {currentUser.isSuperAdmin
+                ? ' · Super Admin'
+                : isAdminDelegate && currentUser.role !== 'admin'
+                ? ' · Admin'
+                : ''}
             </p>
           </div>
           <button

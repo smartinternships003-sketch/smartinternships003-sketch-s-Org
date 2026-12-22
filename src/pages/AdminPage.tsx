@@ -21,6 +21,8 @@ import {
 } from '../data/constants';
 import { exportJsonBackup, parseSpreadsheetFile } from '../lib/exportUtils';
 import { PageHeader, StatusText, VerifiedBadge } from '../components/ui/Common';
+import { AdminTicketsTab } from '../components/admin/AdminTicketsTab';
+import { AdminManagementTab } from '../components/admin/AdminManagementTab';
 import type { DepartmentName, StudyLevel, UserRole } from '../types';
 
 export function AdminPage() {
@@ -44,11 +46,25 @@ export function AdminPage() {
     adminTransferMentor,
     adminReassignTeacher,
     adminImportUsers,
+    canAccessAdminPanel,
+    hasAdminPerm,
+    tickets,
     toast,
   } = useApp();
 
   const currentBeYear = String(new Date().getFullYear() + 543);
-  const [tab, setTab] = useState<'users' | 'companies' | 'groups' | 'rounds' | 'transfer' | 'criteria' | 'settings' | 'audit'>('users');
+  type AdminTabKey =
+    | 'tickets'
+    | 'admins'
+    | 'users'
+    | 'companies'
+    | 'groups'
+    | 'rounds'
+    | 'transfer'
+    | 'criteria'
+    | 'settings'
+    | 'audit';
+  const [tab, setTab] = useState<AdminTabKey>('tickets');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchNote, setBatchNote] = useState('');
 
@@ -101,7 +117,44 @@ export function AdminPage() {
   const [crTitle, setCrTitle] = useState('');
   const [crMax, setCrMax] = useState(10);
 
-  if (!currentUser || currentUser.role !== 'admin') {
+  const allowedTabs: Array<{ k: AdminTabKey; l: string }> = [
+    ...(hasAdminPerm('manage_tickets')
+      ? [{ k: 'tickets' as AdminTabKey, l: `เรื่องร้องเรียน (${tickets.filter((t) => t.status === 'pending' || t.status === 'reopened').length})` }]
+      : []),
+    ...(hasAdminPerm('manage_admins')
+      ? [{ k: 'admins' as AdminTabKey, l: 'จัดการผู้ดูแลระบบ' }]
+      : []),
+    ...(hasAdminPerm('manage_users') || hasAdminPerm('approve_accounts')
+      ? [{ k: 'users' as AdminTabKey, l: 'ผู้ใช้งาน & อนุมัติ' }]
+      : []),
+    ...(hasAdminPerm('manage_companies')
+      ? [{ k: 'companies' as AdminTabKey, l: 'สถานประกอบการ & สาขา' }]
+      : []),
+    ...(hasAdminPerm('manage_students') || hasAdminPerm('manage_rounds')
+      ? [{ k: 'groups' as AdminTabKey, l: 'กลุ่มเรียน & ปีการศึกษา' }]
+      : []),
+    ...(hasAdminPerm('manage_rounds')
+      ? [{ k: 'rounds' as AdminTabKey, l: 'รอบฝึกงาน' }]
+      : []),
+    ...(hasAdminPerm('manage_students') || hasAdminPerm('manage_teachers')
+      ? [{ k: 'transfer' as AdminTabKey, l: 'เปลี่ยนครู / ย้ายบริษัท' }]
+      : []),
+    ...(hasAdminPerm('manage_settings')
+      ? [
+          { k: 'criteria' as AdminTabKey, l: 'เกณฑ์ประเมิน' },
+          { k: 'settings' as AdminTabKey, l: 'ตั้งค่ากลางระบบ' },
+        ]
+      : []),
+    ...(hasAdminPerm('manage_admins')
+      ? [{ k: 'audit' as AdminTabKey, l: 'Audit Log' }]
+      : []),
+  ];
+
+  const activeTab: AdminTabKey = allowedTabs.some((item) => item.k === tab)
+    ? tab
+    : allowedTabs[0]?.k ?? 'tickets';
+
+  if (!currentUser || !canAccessAdminPanel) {
     return (
       <div>
         <PageHeader title="ไม่มีสิทธิ์เข้าถึง" subtitle="หน้านี้สงวนไว้สำหรับผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น" />
@@ -163,22 +216,13 @@ export function AdminPage() {
       />
 
       <div className="flex flex-wrap gap-1 p-1 bg-[#F1F5F9] rounded-lg w-fit">
-        {[
-          { k: 'users', l: 'ผู้ใช้งาน & อนุมัติ' },
-          { k: 'companies', l: 'สถานประกอบการ & สาขา' },
-          { k: 'groups', l: 'กลุ่มเรียน & ปีการศึกษา' },
-          { k: 'rounds', l: 'รอบฝึกงาน' },
-          { k: 'transfer', l: 'เปลี่ยนครู / ย้ายบริษัท' },
-          { k: 'criteria', l: 'เกณฑ์ประเมิน' },
-          { k: 'settings', l: 'ตั้งค่ากลางระบบ' },
-          { k: 'audit', l: 'Audit Log' },
-        ].map((item) => (
+        {allowedTabs.map((item) => (
           <button
             key={item.k}
             type="button"
-            onClick={() => setTab(item.k as typeof tab)}
+            onClick={() => setTab(item.k)}
             className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
-              tab === item.k ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+              activeTab === item.k ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
             }`}
           >
             {item.l}
@@ -186,8 +230,14 @@ export function AdminPage() {
         ))}
       </div>
 
+      {/* SUPPORT TICKETS CENTER */}
+      {activeTab === 'tickets' && hasAdminPerm('manage_tickets') && <AdminTicketsTab />}
+
+      {/* 2-LEVEL ADMIN MANAGEMENT */}
+      {activeTab === 'admins' && hasAdminPerm('manage_admins') && <AdminManagementTab />}
+
       {/* USERS & BATCH VERIFICATION */}
-      {tab === 'users' && (
+      {activeTab === 'users' && (hasAdminPerm('manage_users') || hasAdminPerm('approve_accounts')) && (
         <div className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
           <div className="p-4 border-b border-[#E6EAF2] flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -303,7 +353,7 @@ export function AdminPage() {
       )}
 
       {/* COMPANIES & DEPARTMENTS */}
-      {tab === 'companies' && (
+      {activeTab === 'companies' && hasAdminPerm('manage_companies') && (
         <div className="grid lg:grid-cols-2 gap-6">
           <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-4">
             <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
@@ -378,7 +428,7 @@ export function AdminPage() {
       )}
 
       {/* ROUNDS */}
-      {tab === 'rounds' && (
+      {activeTab === 'rounds' && hasAdminPerm('manage_rounds') && (
         <div className="grid lg:grid-cols-2 gap-6">
           <form
             onSubmit={async (e) => {
@@ -440,7 +490,7 @@ export function AdminPage() {
       )}
 
       {/* INDEPENDENT TRANSFER */}
-      {tab === 'transfer' && (
+      {activeTab === 'transfer' && (hasAdminPerm('manage_students') || hasAdminPerm('manage_teachers')) && (
         <div className="bg-white rounded-xl border border-[#E6EAF2] p-6 space-y-5 max-w-3xl">
           <div>
             <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
@@ -511,7 +561,7 @@ export function AdminPage() {
       )}
 
       {/* EVALUATION CRITERIA */}
-      {tab === 'criteria' && (
+      {activeTab === 'criteria' && hasAdminPerm('manage_settings') && (
         <div className="grid lg:grid-cols-2 gap-6">
           <form
             onSubmit={(e) => {
@@ -559,7 +609,7 @@ export function AdminPage() {
       )}
 
       {/* STUDY GROUPS & ACADEMIC YEARS */}
-      {tab === 'groups' && (
+      {activeTab === 'groups' && (hasAdminPerm('manage_students') || hasAdminPerm('manage_rounds')) && (
         <div className="grid lg:grid-cols-2 gap-6">
           <form
             onSubmit={async (e) => {
@@ -609,7 +659,7 @@ export function AdminPage() {
       )}
 
       {/* CENTRAL SETTINGS */}
-      {tab === 'settings' && (
+      {activeTab === 'settings' && hasAdminPerm('manage_settings') && (
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -651,7 +701,7 @@ export function AdminPage() {
       )}
 
       {/* AUDIT LOG */}
-      {tab === 'audit' && (
+      {activeTab === 'audit' && hasAdminPerm('manage_admins') && (
         <div className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
           <div className="divide-y divide-[#E6EAF2]">
             {auditLogs.length === 0 ? (

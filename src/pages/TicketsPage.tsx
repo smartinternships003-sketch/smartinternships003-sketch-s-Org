@@ -1,0 +1,406 @@
+import React, { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  AlertTriangle,
+  ChevronRight,
+  MessageSquareText,
+  Plus,
+  Search,
+  Send,
+  Ticket as TicketIcon,
+} from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import { ROLE_SHORT_LABELS } from '../data/constants';
+import {
+  TICKET_CATEGORIES,
+  TICKET_STATUS_META,
+  TICKET_STATUS_ORDER,
+  formatBangkokDateTime,
+} from '../lib/tickets';
+import { Modal, PageHeader } from '../components/ui/Common';
+import { MultiImagePicker } from '../components/tickets/MultiImagePicker';
+import { TicketStatusBadge } from '../components/tickets/TicketStatusBadge';
+import type { TicketCategory, TicketStatus } from '../types';
+
+export function TicketsPage() {
+  const {
+    currentUser,
+    tickets,
+    ticketsReady,
+    hasAdminPerm,
+    getProfileById,
+    createTicket,
+    toast,
+  } = useApp();
+  const navigate = useNavigate();
+
+  const isTicketAdmin = hasAdminPerm('manage_tickets');
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [subject, setSubject] = useState('');
+  const [category, setCategory] = useState<TicketCategory>(TICKET_CATEGORIES[0]);
+  const [description, setDescription] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | TicketStatus>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | TicketCategory>('all');
+  const [scopeFilter, setScopeFilter] = useState<'mine' | 'all'>(isTicketAdmin ? 'all' : 'mine');
+
+  const filteredTickets = useMemo(() => {
+    if (!currentUser) return [];
+    const q = search.trim().toLowerCase();
+    return tickets.filter((t) => {
+      if (!isTicketAdmin || scopeFilter === 'mine') {
+        if (t.reporterId !== currentUser.id) return false;
+      }
+      if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      if (categoryFilter !== 'all' && t.category !== categoryFilter) return false;
+      if (q) {
+        const reporterName = getProfileById(t.reporterId)?.fullName ?? '';
+        const haystack = `${t.ticketNumber} ${t.subject} ${t.category} ${t.description} ${reporterName}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [categoryFilter, currentUser, getProfileById, isTicketAdmin, scopeFilter, search, statusFilter, tickets]);
+
+  const myStats = useMemo(() => {
+    if (!currentUser) return { total: 0, active: 0, waiting: 0, resolved: 0 };
+    const base = tickets.filter((t) =>
+      isTicketAdmin && scopeFilter === 'all' ? true : t.reporterId === currentUser.id
+    );
+    return {
+      total: base.length,
+      active: base.filter((t) => ['pending', 'acknowledged', 'in_progress', 'reopened'].includes(t.status)).length,
+      waiting: base.filter((t) => t.status === 'waiting_for_user').length,
+      resolved: base.filter((t) => t.status === 'resolved' || t.status === 'closed').length,
+    };
+  }, [currentUser, isTicketAdmin, scopeFilter, tickets]);
+
+  if (!currentUser) return null;
+
+  const resetForm = () => {
+    setSubject('');
+    setCategory(TICKET_CATEGORIES[0]);
+    setDescription('');
+    setFiles([]);
+    setFormError(null);
+    setUploadStatus(null);
+  };
+
+  const handleCloseModal = () => {
+    if (isSubmitting) return;
+    resetForm();
+    setCreateOpen(false);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    setFormError(null);
+
+    if (!subject.trim()) {
+      setFormError('กรุณาระบุหัวข้อเรื่องร้องเรียน');
+      return;
+    }
+    if (!description.trim()) {
+      setFormError('กรุณาระบุรายละเอียดของปัญหา');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await createTicket({
+        subject,
+        category,
+        description,
+        files,
+        onUploadProgress: (current, total, fileName) => {
+          setUploadStatus(`กำลังอัปโหลดรูปที่ ${current}/${total}: ${fileName}`);
+        },
+      });
+      setUploadStatus(null);
+      if (!res.ok) {
+        setFormError(res.error || 'ส่งเรื่องไม่สำเร็จ');
+        return;
+      }
+      resetForm();
+      setCreateOpen(false);
+      if (res.ticketId) {
+        navigate(`/tickets/${res.ticketId}`);
+      }
+    } finally {
+      setIsSubmitting(false);
+      setUploadStatus(null);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="ร้องเรียนและแจ้งปัญหา"
+        subtitle="ส่งเรื่องร้องเรียนหรือแจ้งปัญหาการใช้งานระบบ แนบรูปภาพหลักฐาน และติดตามการตอบกลับกับผู้ดูแลระบบได้แบบเรียลไทม์"
+        actions={
+          <button
+            type="button"
+            onClick={() => {
+              resetForm();
+              setCreateOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus size={16} /> ส่งเรื่องร้องเรียน / แจ้งปัญหา
+          </button>
+        }
+      />
+
+      {ticketsReady === false && (
+        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 flex items-start gap-3">
+          <AlertTriangle size={18} className="text-[#D97706] shrink-0 mt-0.5" />
+          <div className="text-xs text-[#92400E] space-y-1">
+            <p className="font-semibold">ยังไม่ได้ติดตั้งตารางระบบร้องเรียนใน Supabase</p>
+            <p>
+              กรุณารันไฟล์ <span className="font-mono font-semibold">supabase/migrations/0008_tickets_and_admin_permissions.sql</span> ใน Supabase SQL Editor เพื่อเปิดใช้งานระบบส่งเรื่อง สนทนา อัปโหลดรูปหลักฐาน (Private Bucket) และจัดการสิทธิ์ผู้ดูแลระบบ
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Summary KPI Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="bg-white rounded-xl border border-[#E6EAF2] p-4">
+          <p className="text-xs text-[#5B677D]">ทั้งหมด</p>
+          <p className="text-2xl font-bold text-[#172033] mt-1 tabular-nums">{myStats.total}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-[#E6EAF2] p-4">
+          <p className="text-xs text-[#5B677D]">กำลังดำเนินการ / รอรับเรื่อง</p>
+          <p className="text-2xl font-bold text-[#2563EB] mt-1 tabular-nums">{myStats.active}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-[#E6EAF2] p-4">
+          <p className="text-xs text-[#5B677D]">รอข้อมูลเพิ่มเติม</p>
+          <p className="text-2xl font-bold text-[#DB2777] mt-1 tabular-nums">{myStats.waiting}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-[#E6EAF2] p-4">
+          <p className="text-xs text-[#5B677D]">แก้ไขแล้ว / ปิดเรื่อง</p>
+          <p className="text-2xl font-bold text-[#059669] mt-1 tabular-nums">{myStats.resolved}</p>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="bg-white rounded-xl border border-[#E6EAF2] p-4 space-y-3">
+        <div className="flex flex-col md:flex-row gap-3">
+          <div className="relative flex-1">
+            <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#94A3B8]" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="ค้นหาเลขที่เรื่อง หัวข้อ รายละเอียด หรือชื่อผู้แจ้ง..."
+              className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-[#E6EAF2] focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            />
+          </div>
+          <select
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value as 'all' | TicketCategory)}
+            className="px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
+          >
+            <option value="all">ทุกประเภทเรื่อง</option>
+            {TICKET_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | TicketStatus)}
+            className="px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
+          >
+            <option value="all">ทุกสถานะ</option>
+            {TICKET_STATUS_ORDER.map((s) => (
+              <option key={s} value={s}>
+                {TICKET_STATUS_META[s].label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {isTicketAdmin && (
+          <div className="flex items-center gap-1 p-1 bg-[#F1F5F9] rounded-lg w-fit">
+            <button
+              type="button"
+              onClick={() => setScopeFilter('all')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                scopeFilter === 'all' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+              }`}
+            >
+              เรื่องทั้งหมด (สิทธิ์แอดมิน)
+            </button>
+            <button
+              type="button"
+              onClick={() => setScopeFilter('mine')}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                scopeFilter === 'mine' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+              }`}
+            >
+              เรื่องที่ฉันส่ง
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Ticket List */}
+      <div className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
+        {filteredTickets.length === 0 ? (
+          <div className="py-14 px-6 text-center space-y-3">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-gradient-to-br from-[#DBEAFE] to-[#FCE7F3] flex items-center justify-center text-[#1D4ED8]">
+              <TicketIcon size={22} />
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-[#172033]">ยังไม่มีเรื่องร้องเรียนที่ตรงกับเงื่อนไข</p>
+              <p className="text-xs text-[#7A869A] mt-1">
+                กดปุ่ม &ldquo;ส่งเรื่องร้องเรียน / แจ้งปัญหา&rdquo; ด้านบนเมื่อพบปัญหาการใช้งานหรือมีข้อเสนอแนะ
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="divide-y divide-[#E6EAF2]">
+            {filteredTickets.map((t) => {
+              const reporter = getProfileById(t.reporterId);
+              const assigned = t.assignedAdminId ? getProfileById(t.assignedAdminId) : undefined;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => navigate(`/tickets/${t.id}`)}
+                  className="w-full text-left p-4 sm:p-5 hover:bg-gradient-to-r hover:from-[#EFF6FF]/60 hover:to-[#FDF2F8]/60 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1.5 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs font-semibold text-[#1D4ED8] bg-[#EFF6FF] px-2 py-0.5 rounded">
+                        {t.ticketNumber}
+                      </span>
+                      <TicketStatusBadge status={t.status} />
+                      <span className="text-xs text-[#5B677D]">{t.category}</span>
+                    </div>
+                    <h3 className="text-sm sm:text-base font-semibold text-[#172033] truncate">
+                      {t.subject}
+                    </h3>
+                    <p className="text-xs text-[#5B677D] line-clamp-1">{t.description}</p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#7A869A]">
+                      <span>
+                        ผู้แจ้ง: {reporter?.fullName || 'ผู้ใช้งาน'} ({ROLE_SHORT_LABELS[t.reporterRole]})
+                      </span>
+                      <span>อัปเดต: {formatBangkokDateTime(t.updatedAt)}</span>
+                      {assigned && <span>ผู้รับผิดชอบ: {assigned.fullName}</span>}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#2563EB] shrink-0">
+                    <MessageSquareText size={15} />
+                    <span>ดูรายละเอียด & ตอบกลับ</span>
+                    <ChevronRight size={15} />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Create Ticket Modal */}
+      <Modal
+        open={createOpen}
+        title="ส่งเรื่องร้องเรียน / แจ้งปัญหา"
+        onClose={handleCloseModal}
+        maxWidth="max-w-xl"
+      >
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {formError && (
+            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C]">
+              {formError}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-1">
+              หัวข้อเรื่องร้องเรียน <span className="text-[#DC2626]">*</span>
+            </label>
+            <input
+              required
+              maxLength={200}
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder="เช่น ไม่สามารถกดลงเวลาเข้าฝึกงานได้"
+              className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-1">
+              ประเภทเรื่องร้องเรียน <span className="text-[#DC2626]">*</span>
+            </label>
+            <select
+              value={category}
+              onChange={(e) => setCategory(e.target.value as TicketCategory)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            >
+              {TICKET_CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-1">
+              รายละเอียดของปัญหา <span className="text-[#DC2626]">*</span>
+            </label>
+            <textarea
+              required
+              rows={5}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="อธิบายรายละเอียดเหตุการณ์ วันเวลา ข้อความแจ้งเตือน หรือขั้นตอนที่ทำให้เกิดปัญหา..."
+              className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            />
+          </div>
+
+          <MultiImagePicker
+            files={files}
+            onChange={setFiles}
+            onError={(msg) => toast('error', 'แนบรูปภาพไม่สำเร็จ', msg)}
+            disabled={isSubmitting}
+            uploadStatus={uploadStatus}
+          />
+
+          <div className="p-3 rounded-lg bg-[#EFF6FF]/70 border border-[#BFDBFE] text-[11px] text-[#1E40AF]">
+            รูปภาพหลักฐานจะถูกจัดเก็บในพื้นที่จัดเก็บส่วนตัว (Private Storage) เข้าถึงได้เฉพาะคุณและผู้ดูแลระบบที่มีสิทธิ์เท่านั้น
+          </div>
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#E6EAF2]">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={handleCloseModal}
+              className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-[#172033] text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              ยกเลิก
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmitting || ticketsReady === false}
+              className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Send size={14} />
+              {isSubmitting ? 'กำลังส่งเรื่อง...' : 'ส่งเรื่อง'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}

@@ -288,10 +288,21 @@ export interface NotificationItem {
   userId: string;
   title: string;
   body: string;
-  category: 'matching' | 'attendance' | 'task' | 'leave' | 'supervision' | 'verification' | 'chat';
+  category:
+    | 'matching'
+    | 'attendance'
+    | 'task'
+    | 'leave'
+    | 'supervision'
+    | 'verification'
+    | 'chat'
+    | 'ticket'
+    | 'system';
   isRead: boolean;
   createdAt: string;
   linkPath?: string;
+  ticketId?: string;
+  eventType?: string;
 }
 
 export interface ChatMessage {
@@ -394,3 +405,117 @@ export interface ToastMessage {
   title: string;
   description?: string;
 }
+
+export type TicketCategory =
+  | 'ปัญหาการใช้งานระบบ'
+  | 'ปัญหาการลงเวลาฝึกงาน'
+  | 'ปัญหาบัญชีผู้ใช้งาน'
+  | 'ปัญหาสถานประกอบการ'
+  | 'ปัญหาการมอบหมายงาน'
+  | 'ปัญหาการประเมินผล'
+  | 'ร้องเรียนพฤติกรรมไม่เหมาะสม'
+  | 'ข้อเสนอแนะเพื่อปรับปรุงระบบ'
+  | 'อื่น ๆ';
+
+export type TicketStatus =
+  | 'pending'
+  | 'acknowledged'
+  | 'in_progress'
+  | 'waiting_for_user'
+  | 'resolved'
+  | 'closed'
+  | 'reopened';
+
+export interface TicketAttachment {
+  id: string;
+  ticketId: string;
+  messageId?: string;
+  uploaderId: string;
+  storagePath: string;
+  fileName: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  fileSizeBytes: number;
+  createdAt: string;
+}
+
+export interface TicketMessage {
+  id: string;
+  ticketId: string;
+  senderId: string;
+  senderRoleSnapshot: UserRole;
+  isAdminMessage: boolean;
+  messageType: 'reply' | 'resolution' | 'info_request' | 'reopen' | 'system';
+  body: string;
+  createdAt: string;
+  attachments?: TicketAttachment[];
+}
+
+export interface TicketStatusHistory {
+  id: string;
+  ticketId: string;
+  oldStatus?: TicketStatus;
+  newStatus: TicketStatus;
+  changedBy?: string;
+  assignedAdminId?: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface Ticket {
+  id: string;
+  ticketNumber: string;
+  reporterId: string;
+  reporterRole: UserRole;
+  subject: string;
+  category: TicketCategory;
+  description: string;
+  status: TicketStatus;
+  assignedAdminId?: string;
+  problemSummary?: string;
+  solutionDetails?: string;
+  resolutionMessage?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  closedAt?: string;
+  closedBy?: string;
+  reopenedAt?: string;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AdminPermissionKey =
+  | 'manage_tickets'
+  | 'manage_users'
+  | 'approve_accounts'
+  | 'manage_students'
+  | 'manage_teachers'
+  | 'manage_companies'
+  | 'manage_rounds'
+  | 'manage_reports'
+  | 'manage_settings'
+  | 'manage_admins';
+
+export interface AdminPermissionRecord {
+  userId: string;
+  permissions: AdminPermissionKey[];
+  isActive: boolean;
+  grantedBy?: string;
+  grantedAt: string;
+  revokedBy?: string;
+  revokedAt?: string;
+  note?: string;
+  updatedAt: string;
+}
+
+export interface AdminRoleHistoryItem {
+  id: string;
+  targetUserId: string;
+  actorId?: string;
+  action: 'granted' | 'updated' | 'revoked';
+  previousPermissions: AdminPermissionKey[];
+  newPermissions: AdminPermissionKey[];
+  note?: string;
+  createdAt: string;
+}
+
