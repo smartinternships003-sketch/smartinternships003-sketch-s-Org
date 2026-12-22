@@ -107,6 +107,7 @@ interface AppContextValue {
   checklist: DocumentChecklistItem[];
   auditLogs: AuditLogItem[];
   ticketsReady: boolean | null;
+  ticketsError: string | null;
   tickets: Ticket[];
   myAdminPermissions: AdminPermissionKey[];
   isAdminDelegate: boolean;
@@ -283,6 +284,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [checklist, setChecklist] = useState<DocumentChecklistItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [ticketsReady, setTicketsReady] = useState<boolean | null>(null);
+  const [ticketsError, setTicketsError] = useState<string | null>(null);
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [myAdminPermissions, setMyAdminPermissions] = useState<AdminPermissionKey[]>([]);
   const [isAdminDelegate, setIsAdminDelegate] = useState(false);
@@ -369,6 +371,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setChecklist([]);
     setAuditLogs([]);
     setTicketsReady(null);
+    setTicketsError(null);
     setTickets([]);
     setMyAdminPermissions([]);
     setIsAdminDelegate(false);
@@ -419,10 +422,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .select('*')
       .order('last_message_at', { ascending: false });
     if (error) {
-      if (isMissingTableError(error)) setTicketsReady(false);
+      if (isMissingTableError(error)) {
+        setTicketsReady(false);
+        setTicketsError(
+          'ยังไม่พบตารางระบบร้องเรียนใน Supabase กรุณารัน supabase/migrations/0008_tickets_and_admin_permissions.sql'
+        );
+      } else {
+        setTicketsError(error.message || 'ไม่สามารถโหลดรายการเรื่องร้องเรียนได้');
+      }
       return;
     }
     setTicketsReady(true);
+    setTicketsError(null);
     setTickets((data ?? []).map((row) => mapTicketRow(row as Record<string, unknown>)));
   }, []);
 
@@ -1046,6 +1057,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
         refreshTickets();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'confidential_reports' }, () => {
+        refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
         refreshAdminPermissions();
@@ -2660,6 +2674,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         checklist,
         auditLogs,
         ticketsReady,
+        ticketsError,
         tickets,
         myAdminPermissions,
         isAdminDelegate,

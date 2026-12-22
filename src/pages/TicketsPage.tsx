@@ -1,12 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ChevronRight,
   MessageSquareText,
   Plus,
+  RefreshCw,
   Search,
   Send,
+  ShieldAlert,
   Ticket as TicketIcon,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -17,18 +19,21 @@ import {
   TICKET_STATUS_ORDER,
   formatBangkokDateTime,
 } from '../lib/tickets';
-import { Modal, PageHeader } from '../components/ui/Common';
+import { Modal, PageHeader, StatusText } from '../components/ui/Common';
 import { MultiImagePicker } from '../components/tickets/MultiImagePicker';
 import { TicketStatusBadge } from '../components/tickets/TicketStatusBadge';
-import type { TicketCategory, TicketStatus } from '../types';
+import type { ConfidentialReport, TicketCategory, TicketStatus } from '../types';
 
 export function TicketsPage() {
   const {
     currentUser,
     tickets,
     ticketsReady,
+    ticketsError,
+    confidentialReports,
     hasAdminPerm,
     getProfileById,
+    refreshAllData,
     createTicket,
     toast,
   } = useApp();
@@ -44,17 +49,35 @@ export function TicketsPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [activeReport, setActiveReport] = useState<ConfidentialReport | null>(null);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | TicketStatus>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | TicketCategory>('all');
-  const [scopeFilter, setScopeFilter] = useState<'mine' | 'all'>(isTicketAdmin ? 'all' : 'mine');
+  const [scopeOverride, setScopeOverride] = useState<'mine' | 'all' | null>(null);
+
+  const effectiveScope: 'mine' | 'all' = scopeOverride ?? (isTicketAdmin ? 'all' : 'mine');
+
+  useEffect(() => {
+    refreshAllData();
+  }, [refreshAllData]);
+
+  const handleManualRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await refreshAllData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   const filteredTickets = useMemo(() => {
     if (!currentUser) return [];
     const q = search.trim().toLowerCase();
     return tickets.filter((t) => {
-      if (!isTicketAdmin || scopeFilter === 'mine') {
+      if (!isTicketAdmin || effectiveScope === 'mine') {
         if (t.reporterId !== currentUser.id) return false;
       }
       if (statusFilter !== 'all' && t.status !== statusFilter) return false;
@@ -66,12 +89,24 @@ export function TicketsPage() {
       }
       return true;
     });
-  }, [categoryFilter, currentUser, getProfileById, isTicketAdmin, scopeFilter, search, statusFilter, tickets]);
+  }, [categoryFilter, currentUser, effectiveScope, getProfileById, isTicketAdmin, search, statusFilter, tickets]);
+
+  const visibleConfidentialReports = useMemo(() => {
+    if (!currentUser) return [];
+    const q = search.trim().toLowerCase();
+    return confidentialReports.filter((r) => {
+      if (!isTicketAdmin || effectiveScope === 'mine') {
+        if (r.reporterId !== currentUser.id) return false;
+      }
+      if (!q) return true;
+      return `${r.subject} ${r.category} ${r.details} ${r.reporterName}`.toLowerCase().includes(q);
+    });
+  }, [confidentialReports, currentUser, effectiveScope, isTicketAdmin, search]);
 
   const myStats = useMemo(() => {
     if (!currentUser) return { total: 0, active: 0, waiting: 0, resolved: 0 };
     const base = tickets.filter((t) =>
-      isTicketAdmin && scopeFilter === 'all' ? true : t.reporterId === currentUser.id
+      isTicketAdmin && effectiveScope === 'all' ? true : t.reporterId === currentUser.id
     );
     return {
       total: base.length,
@@ -79,7 +114,7 @@ export function TicketsPage() {
       waiting: base.filter((t) => t.status === 'waiting_for_user').length,
       resolved: base.filter((t) => t.status === 'resolved' || t.status === 'closed').length,
     };
-  }, [currentUser, isTicketAdmin, scopeFilter, tickets]);
+  }, [currentUser, effectiveScope, isTicketAdmin, tickets]);
 
   if (!currentUser) return null;
 
@@ -145,27 +180,45 @@ export function TicketsPage() {
         title="ร้องเรียนและแจ้งปัญหา"
         subtitle="ส่งเรื่องร้องเรียนหรือแจ้งปัญหาการใช้งานระบบ แนบรูปภาพหลักฐาน และติดตามการตอบกลับกับผู้ดูแลระบบได้แบบเรียลไทม์"
         actions={
-          <button
-            type="button"
-            onClick={() => {
-              resetForm();
-              setCreateOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Plus size={16} /> ส่งเรื่องร้องเรียน / แจ้งปัญหา
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#334155] cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} /> รีเฟรช
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                resetForm();
+                setCreateOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Plus size={16} /> ส่งเรื่องร้องเรียน / แจ้งปัญหา
+            </button>
+          </div>
         }
       />
 
-      {ticketsReady === false && (
+      {(ticketsReady === false || ticketsError) && (
         <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 flex items-start gap-3">
           <AlertTriangle size={18} className="text-[#D97706] shrink-0 mt-0.5" />
           <div className="text-xs text-[#92400E] space-y-1">
-            <p className="font-semibold">ยังไม่ได้ติดตั้งตารางระบบร้องเรียนใน Supabase</p>
-            <p>
-              กรุณารันไฟล์ <span className="font-mono font-semibold">supabase/migrations/0008_tickets_and_admin_permissions.sql</span> ใน Supabase SQL Editor เพื่อเปิดใช้งานระบบส่งเรื่อง สนทนา อัปโหลดรูปหลักฐาน (Private Bucket) และจัดการสิทธิ์ผู้ดูแลระบบ
+            <p className="font-semibold">
+              {ticketsReady === false
+                ? 'ยังไม่ได้ติดตั้งตารางระบบร้องเรียนใน Supabase'
+                : 'เกิดข้อผิดพลาดในการโหลดรายการเรื่องร้องเรียน'}
             </p>
+            <p>{ticketsError}</p>
+            {ticketsReady === false && (
+              <p>
+                กรุณารันไฟล์ <span className="font-mono font-semibold">supabase/migrations/0008_tickets_and_admin_permissions.sql</span> และ{' '}
+                <span className="font-mono font-semibold">0009_sync_email_verified_and_report_alerts.sql</span> ใน Supabase SQL Editor
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -232,18 +285,18 @@ export function TicketsPage() {
           <div className="flex items-center gap-1 p-1 bg-[#F1F5F9] rounded-lg w-fit">
             <button
               type="button"
-              onClick={() => setScopeFilter('all')}
+              onClick={() => setScopeOverride('all')}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
-                scopeFilter === 'all' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+                effectiveScope === 'all' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
               }`}
             >
               เรื่องทั้งหมด (สิทธิ์แอดมิน)
             </button>
             <button
               type="button"
-              onClick={() => setScopeFilter('mine')}
+              onClick={() => setScopeOverride('mine')}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
-                scopeFilter === 'mine' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+                effectiveScope === 'mine' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
               }`}
             >
               เรื่องที่ฉันส่ง
@@ -400,6 +453,80 @@ export function TicketsPage() {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Legacy Confidential Reports */}
+      {visibleConfidentialReports.length > 0 && (
+        <div className="bg-white rounded-xl border border-[#FBCFE8] overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#FBCFE8] bg-[#FDF2F8]/60">
+            <h3 className="text-sm font-semibold text-[#9D174D] flex items-center gap-2">
+              <ShieldAlert size={16} /> เรื่องร้องเรียนแบบลับ / รายการเดิม ({visibleConfidentialReports.length})
+            </h3>
+          </div>
+          <div className="divide-y divide-[#E6EAF2]">
+            {visibleConfidentialReports.map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => setActiveReport(r)}
+                className="w-full text-left p-4 hover:bg-[#FDF2F8]/40 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-[#172033]">{r.subject}</span>
+                    <StatusText
+                      tone={r.status === 'resolved' ? 'green' : r.status === 'reviewing' ? 'amber' : r.status === 'closed' ? 'gray' : 'pink'}
+                      label={r.status === 'resolved' ? 'แก้ไขแล้ว' : r.status === 'reviewing' ? 'กำลังตรวจสอบ' : r.status === 'closed' ? 'ปิดเรื่อง' : 'เปิดเรื่อง'}
+                    />
+                  </div>
+                  <p className="text-xs text-[#5B677D]">
+                    {r.category} · {r.reporterName} · {formatBangkokDateTime(r.createdAt)}
+                  </p>
+                  <p className="text-xs text-[#334155] line-clamp-1">{r.details}</p>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#DB2777] shrink-0">
+                  อ่านรายละเอียด <ChevronRight size={14} />
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Legacy Confidential Report Detail Modal */}
+      <Modal
+        open={Boolean(activeReport)}
+        title={activeReport ? `เรื่องร้องเรียนแบบลับ: ${activeReport.subject}` : ''}
+        onClose={() => setActiveReport(null)}
+        maxWidth="max-w-lg"
+      >
+        {activeReport && (
+          <div className="space-y-4">
+            <div className="text-xs text-[#5B677D] space-y-1">
+              <p><strong>ประเภท:</strong> {activeReport.category}</p>
+              <p><strong>ผู้แจ้ง:</strong> {activeReport.reporterName}</p>
+              <p><strong>วันที่ส่ง:</strong> {formatBangkokDateTime(activeReport.createdAt)}</p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] text-sm text-[#172033] whitespace-pre-wrap leading-relaxed">
+              {activeReport.details}
+            </div>
+            {activeReport.adminResponse && (
+              <div className="p-3.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs text-[#1E3A8A] whitespace-pre-wrap">
+                <p className="font-semibold mb-1">การตอบกลับจากผู้ดูแลระบบ:</p>
+                {activeReport.adminResponse}
+              </div>
+            )}
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setActiveReport(null)}
+                className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white text-xs font-semibold cursor-pointer"
+              >
+                ปิดหน้าต่าง
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

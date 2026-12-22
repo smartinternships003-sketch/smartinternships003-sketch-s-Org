@@ -4,8 +4,8 @@ import { Send, Paperclip, Megaphone, ShieldAlert, CheckCheck, LifeBuoy, ArrowRig
 import { useApp } from '../context/AppContext';
 import { ROLE_SHORT_LABELS, formatThaiDate, formatThaiTime } from '../data/constants';
 import { validateUploadFile } from '../lib/supabase';
-import { PageHeader, StatusText } from '../components/ui/Common';
-import type { UserRole } from '../types';
+import { PageHeader, StatusText, Modal } from '../components/ui/Common';
+import type { ConfidentialReport, UserRole } from '../types';
 
 export function CommunicationPage() {
   const navigate = useNavigate();
@@ -22,6 +22,7 @@ export function CommunicationPage() {
     confidentialReports,
     submitConfidentialReport,
     adminRespondReport,
+    hasAdminPerm,
     toast,
   } = useApp();
 
@@ -38,8 +39,16 @@ export function CommunicationPage() {
   const [repSubj, setRepSubj] = useState('');
   const [repDetails, setRepDetails] = useState('');
   const [repAnon, setRepAnon] = useState(true);
+  const [activeReport, setActiveReport] = useState<ConfidentialReport | null>(null);
+  const [replyStatus, setReplyStatus] = useState<ConfidentialReport['status']>('reviewing');
+  const [replyText, setReplyText] = useState('');
 
   if (!currentUser) return null;
+
+  const canManageReports =
+    currentUser.role === 'admin' ||
+    Boolean(currentUser.isSuperAdmin) ||
+    hasAdminPerm('manage_tickets');
 
   const roomMessages = chatMessages.filter((m) => m.roomId === activeRoomId);
 
@@ -304,43 +313,109 @@ export function CommunicationPage() {
 
           <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-3">
             <h2 className="text-base font-semibold text-[#172033]">
-              {currentUser.role === 'admin' ? 'กล่องรับเรื่องร้องเรียน (เฉพาะแอดมิน)' : 'รายการเรื่องร้องเรียนของคุณ'}
+              {canManageReports ? 'กล่องรับเรื่องร้องเรียน (เฉพาะแอดมิน)' : 'รายการเรื่องร้องเรียนของคุณ'}
             </h2>
             <div className="divide-y divide-[#E6EAF2]">
               {confidentialReports
-                .filter((r) => currentUser.role === 'admin' || r.reporterId === currentUser.id)
+                .filter((r) => canManageReports || r.reporterId === currentUser.id)
                 .map((r) => (
-                  <div key={r.id} className="py-3.5 first:pt-0 space-y-1.5">
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveReport(r);
+                      setReplyStatus(r.status === 'open' ? 'reviewing' : r.status);
+                      setReplyText(r.adminResponse ?? '');
+                    }}
+                    className="w-full text-left py-3.5 first:pt-0 space-y-1.5 hover:bg-[#F8FAFC] px-2 -mx-2 rounded-lg cursor-pointer transition-colors"
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-[#172033]">{r.subject}</span>
                       <StatusText
-                        tone={r.status === 'resolved' ? 'green' : r.status === 'reviewing' ? 'amber' : 'pink'}
-                        label={r.status === 'resolved' ? 'ดำเนินการแล้ว' : r.status === 'reviewing' ? 'กำลังตรวจสอบ' : 'เปิดเรื่อง'}
+                        tone={r.status === 'resolved' ? 'green' : r.status === 'reviewing' ? 'amber' : r.status === 'closed' ? 'gray' : 'pink'}
+                        label={r.status === 'resolved' ? 'ดำเนินการแล้ว' : r.status === 'reviewing' ? 'กำลังตรวจสอบ' : r.status === 'closed' ? 'ปิดเรื่อง' : 'เปิดเรื่อง'}
                       />
                     </div>
                     <p className="text-xs text-[#5B677D]">{r.category} · {r.reporterName}</p>
-                    <p className="text-xs text-[#334155]">{r.details}</p>
+                    <p className="text-xs text-[#334155] line-clamp-2">{r.details}</p>
                     {r.adminResponse && (
                       <p className="text-xs text-[#1D4ED8] bg-[#EFF6FF] p-2 rounded">
                         <strong>ตอบกลับ:</strong> {r.adminResponse}
                       </p>
                     )}
-                    {currentUser.role === 'admin' && r.status !== 'resolved' && (
-                      <button
-                        type="button"
-                        onClick={() => adminRespondReport(r.id, 'resolved', 'ดำเนินการประสานงานและแก้ไขเรียบร้อยแล้ว')}
-                        className="px-3 py-1 rounded bg-[#059669] text-white text-xs font-semibold cursor-pointer"
-                      >
-                        ปิดเรื่อง (แก้ไขแล้ว)
-                      </button>
-                    )}
-                  </div>
+                    <p className="text-[11px] font-semibold text-[#2563EB]">คลิกเพื่ออ่านรายละเอียด{canManageReports ? 'และตอบกลับ' : ''}</p>
+                  </button>
                 ))}
             </div>
           </div>
           </div>
         </div>
       )}
+
+      <Modal
+        open={Boolean(activeReport)}
+        title={activeReport ? `รายละเอียดเรื่องร้องเรียน: ${activeReport.subject}` : ''}
+        onClose={() => setActiveReport(null)}
+        maxWidth="max-w-lg"
+      >
+        {activeReport && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (canManageReports) {
+                await adminRespondReport(activeReport.id, replyStatus, replyText.trim());
+              }
+              setActiveReport(null);
+            }}
+            className="space-y-4"
+          >
+            <div className="text-xs text-[#5B677D] space-y-1">
+              <p><strong>ประเภท:</strong> {activeReport.category}</p>
+              <p><strong>ผู้แจ้ง:</strong> {activeReport.reporterName}</p>
+              <p><strong>วันที่ส่ง:</strong> {formatThaiDate(activeReport.createdAt)}</p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] text-sm text-[#172033] whitespace-pre-wrap">
+              {activeReport.details}
+            </div>
+            {canManageReports ? (
+              <>
+                <select
+                  value={replyStatus}
+                  onChange={(e) => setReplyStatus(e.target.value as ConfidentialReport['status'])}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
+                >
+                  <option value="open">เปิดเรื่อง</option>
+                  <option value="reviewing">กำลังตรวจสอบ</option>
+                  <option value="resolved">แก้ไขแล้ว</option>
+                  <option value="closed">ปิดเรื่อง</option>
+                </select>
+                <textarea
+                  rows={3}
+                  required
+                  value={replyText}
+                  onChange={(e) => setReplyText(e.target.value)}
+                  placeholder="พิมพ์ข้อความตอบกลับ..."
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
+                />
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setActiveReport(null)} className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white text-xs font-semibold cursor-pointer">
+                    ยกเลิก
+                  </button>
+                  <button type="submit" className="px-4 py-2 rounded-lg bg-[#2563EB] text-white text-xs font-semibold cursor-pointer">
+                    บันทึกการตอบกลับ
+                  </button>
+                </div>
+              </>
+            ) : (
+              activeReport.adminResponse && (
+                <div className="p-3 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs text-[#1E3A8A] whitespace-pre-wrap">
+                  <strong>ตอบกลับจากผู้ดูแลระบบ:</strong> {activeReport.adminResponse}
+                </div>
+              )
+            )}
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

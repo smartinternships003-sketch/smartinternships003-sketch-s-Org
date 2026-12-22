@@ -1,11 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowUpDown,
   CheckCircle2,
   ChevronRight,
+  RefreshCw,
   Search,
+  ShieldAlert,
   Ticket as TicketIcon,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
@@ -16,15 +18,27 @@ import {
   TICKET_STATUS_ORDER,
   formatBangkokDateTime,
 } from '../../lib/tickets';
+import { Modal, StatusText } from '../ui/Common';
 import { TicketStatusBadge } from '../tickets/TicketStatusBadge';
-import type { TicketCategory, TicketStatus } from '../../types';
+import type { ConfidentialReport, TicketCategory, TicketStatus } from '../../types';
+
+const LEGACY_STATUS_META: Record<ConfidentialReport['status'], { label: string; tone: 'pink' | 'amber' | 'green' | 'gray' }> = {
+  open: { label: 'เปิดเรื่อง', tone: 'pink' },
+  reviewing: { label: 'กำลังตรวจสอบ', tone: 'amber' },
+  resolved: { label: 'แก้ไขแล้ว', tone: 'green' },
+  closed: { label: 'ปิดเรื่อง', tone: 'gray' },
+};
 
 export function AdminTicketsTab() {
   const {
     tickets,
     ticketsReady,
+    ticketsError,
+    confidentialReports,
     getProfileById,
+    refreshAllData,
     transitionTicketStatus,
+    adminRespondReport,
     toast,
   } = useApp();
   const navigate = useNavigate();
@@ -34,6 +48,27 @@ export function AdminTicketsTab() {
   const [categoryFilter, setCategoryFilter] = useState<'all' | TicketCategory>('all');
   const [sortBy, setSortBy] = useState<'updated_desc' | 'created_desc' | 'created_asc'>('updated_desc');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  // Legacy confidential_reports detail/reply modal
+  const [activeReport, setActiveReport] = useState<ConfidentialReport | null>(null);
+  const [reportStatus, setReportStatus] = useState<ConfidentialReport['status']>('reviewing');
+  const [reportReply, setReportReply] = useState('');
+  const [isSavingReport, setIsSavingReport] = useState(false);
+
+  useEffect(() => {
+    refreshAllData();
+  }, [refreshAllData]);
+
+  const handleManualRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await refreshAllData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   const statusCounts = useMemo(() => {
     const counts: Record<TicketStatus, number> = {
@@ -75,6 +110,14 @@ export function AdminTicketsTab() {
     });
   }, [categoryFilter, getProfileById, search, sortBy, statusFilter, tickets]);
 
+  const filteredReports = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return confidentialReports.filter((r) => {
+      if (!q) return true;
+      return `${r.subject} ${r.category} ${r.details} ${r.reporterName}`.toLowerCase().includes(q);
+    });
+  }, [confidentialReports, search]);
+
   const handleQuickAcknowledge = async (e: React.MouseEvent, ticketId: string, ticketNumber: string) => {
     e.stopPropagation();
     if (busyId) return;
@@ -93,16 +136,36 @@ export function AdminTicketsTab() {
     }
   };
 
+  const handleSaveReportResponse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeReport || isSavingReport) return;
+    setIsSavingReport(true);
+    try {
+      await adminRespondReport(activeReport.id, reportStatus, reportReply.trim());
+      setActiveReport(null);
+    } finally {
+      setIsSavingReport(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
-      {ticketsReady === false && (
+      {(ticketsReady === false || ticketsError) && (
         <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 flex items-start gap-3">
           <AlertTriangle size={18} className="text-[#D97706] shrink-0 mt-0.5" />
-          <div className="text-xs text-[#92400E] space-y-1">
-            <p className="font-semibold">ยังไม่ได้ติดตั้งตารางระบบเรื่องร้องเรียนใน Supabase</p>
-            <p>
-              กรุณารันไฟล์ <span className="font-mono font-semibold">supabase/migrations/0008_tickets_and_admin_permissions.sql</span> ใน Supabase SQL Editor ก่อนใช้งานศูนย์รับเรื่องร้องเรียน
+          <div className="text-xs text-[#92400E] space-y-1 flex-1">
+            <p className="font-semibold">
+              {ticketsReady === false
+                ? 'ยังไม่ได้ติดตั้งตารางระบบเรื่องร้องเรียนใหม่ใน Supabase'
+                : 'เกิดข้อผิดพลาดในการโหลดรายการเรื่องร้องเรียน'}
             </p>
+            <p>{ticketsError}</p>
+            {ticketsReady === false && (
+              <p>
+                กรุณารันไฟล์ <span className="font-mono font-semibold">supabase/migrations/0008_tickets_and_admin_permissions.sql</span> และ{' '}
+                <span className="font-mono font-semibold">0009_sync_email_verified_and_report_alerts.sql</span> ใน Supabase SQL Editor
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -182,6 +245,14 @@ export function AdminTicketsTab() {
             <option value="created_asc">ส่งเรื่องเก่าสุดก่อน</option>
           </select>
         </div>
+        <button
+          type="button"
+          onClick={handleManualRefresh}
+          disabled={isRefreshing}
+          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#334155] cursor-pointer whitespace-nowrap"
+        >
+          <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} /> รีเฟรช
+        </button>
       </div>
 
       {/* Tickets Table */}
@@ -189,7 +260,11 @@ export function AdminTicketsTab() {
         {filtered.length === 0 ? (
           <div className="py-12 text-center space-y-2">
             <TicketIcon size={28} className="mx-auto text-[#CBD5E1]" />
-            <p className="text-sm font-medium text-[#5B677D]">ไม่พบเรื่องร้องเรียนที่ตรงกับตัวกรอง</p>
+            <p className="text-sm font-medium text-[#5B677D]">
+              {ticketsReady === false
+                ? 'ยังไม่พบตารางเรื่องร้องเรียนแบบใหม่ (ดูเรื่องร้องเรียนแบบลับด้านล่างได้)'
+                : 'ไม่พบเรื่องร้องเรียนที่ตรงกับตัวกรอง'}
+            </p>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -262,6 +337,111 @@ export function AdminTicketsTab() {
           </div>
         )}
       </div>
+
+      {/* Legacy Confidential Reports Section (ensures zero complaints go unseen) */}
+      {filteredReports.length > 0 && (
+        <div className="bg-white rounded-xl border border-[#FBCFE8] overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-[#FBCFE8] bg-[#FDF2F8]/60 flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#9D174D] flex items-center gap-2">
+              <ShieldAlert size={16} /> เรื่องร้องเรียนแบบลับ / รายการจากหน้าแชต ({filteredReports.length})
+            </h3>
+            <span className="text-[11px] text-[#BE185D]">คลิกเพื่ออ่านรายละเอียดและพิมพ์ตอบกลับ</span>
+          </div>
+          <div className="divide-y divide-[#E6EAF2]">
+            {filteredReports.map((r) => {
+              const meta = LEGACY_STATUS_META[r.status] ?? LEGACY_STATUS_META.open;
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveReport(r);
+                    setReportStatus(r.status === 'open' ? 'reviewing' : r.status);
+                    setReportReply(r.adminResponse ?? '');
+                  }}
+                  className="w-full text-left p-4 hover:bg-[#FDF2F8]/40 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[#172033]">{r.subject}</span>
+                      <StatusText tone={meta.tone} label={meta.label} />
+                    </div>
+                    <p className="text-xs text-[#5B677D]">
+                      {r.category} · {r.reporterName} · {formatBangkokDateTime(r.createdAt)}
+                    </p>
+                    <p className="text-xs text-[#334155] line-clamp-1">{r.details}</p>
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#DB2777] shrink-0">
+                    เปิดดู & ตอบกลับ <ChevronRight size={14} />
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Confidential Report Detail & Reply Modal */}
+      <Modal
+        open={Boolean(activeReport)}
+        title={activeReport ? `เรื่องร้องเรียนแบบลับ: ${activeReport.subject}` : ''}
+        onClose={() => !isSavingReport && setActiveReport(null)}
+        maxWidth="max-w-lg"
+      >
+        {activeReport && (
+          <form onSubmit={handleSaveReportResponse} className="space-y-4">
+            <div className="text-xs text-[#5B677D] space-y-1">
+              <p><strong>ประเภท:</strong> {activeReport.category}</p>
+              <p><strong>ผู้แจ้ง:</strong> {activeReport.reporterName}</p>
+              <p><strong>วันที่ส่ง:</strong> {formatBangkokDateTime(activeReport.createdAt)}</p>
+            </div>
+            <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] text-sm text-[#172033] whitespace-pre-wrap leading-relaxed">
+              {activeReport.details}
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#172033] mb-1">สถานะการดำเนินการ</label>
+              <select
+                value={reportStatus}
+                onChange={(e) => setReportStatus(e.target.value as ConfidentialReport['status'])}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
+              >
+                <option value="open">เปิดเรื่อง</option>
+                <option value="reviewing">กำลังตรวจสอบ</option>
+                <option value="resolved">แก้ไขแล้ว</option>
+                <option value="closed">ปิดเรื่อง</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#172033] mb-1">ข้อความตอบกลับถึงผู้แจ้ง</label>
+              <textarea
+                rows={4}
+                required
+                value={reportReply}
+                onChange={(e) => setReportReply(e.target.value)}
+                placeholder="พิมพ์รายละเอียดการตรวจสอบหรือวิธีแก้ไข..."
+                className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#E6EAF2]">
+              <button
+                type="button"
+                disabled={isSavingReport}
+                onClick={() => setActiveReport(null)}
+                className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white text-xs font-semibold cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingReport}
+                className="px-5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+              >
+                {isSavingReport ? 'กำลังบันทึก...' : 'บันทึกการตอบกลับ'}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

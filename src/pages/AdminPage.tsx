@@ -49,6 +49,7 @@ export function AdminPage() {
     canAccessAdminPanel,
     hasAdminPerm,
     tickets,
+    confidentialReports,
     toast,
   } = useApp();
 
@@ -117,9 +118,18 @@ export function AdminPage() {
   const [crTitle, setCrTitle] = useState('');
   const [crMax, setCrMax] = useState(10);
 
+  const canViewTicketsTab =
+    hasAdminPerm('manage_tickets') ||
+    currentUser?.role === 'admin' ||
+    Boolean(currentUser?.isSuperAdmin);
+
+  const activeTicketBadgeCount =
+    tickets.filter((t) => t.status === 'pending' || t.status === 'reopened').length +
+    confidentialReports.filter((r) => r.status === 'open' || r.status === 'reviewing').length;
+
   const allowedTabs: Array<{ k: AdminTabKey; l: string }> = [
-    ...(hasAdminPerm('manage_tickets')
-      ? [{ k: 'tickets' as AdminTabKey, l: `เรื่องร้องเรียน (${tickets.filter((t) => t.status === 'pending' || t.status === 'reopened').length})` }]
+    ...(canViewTicketsTab
+      ? [{ k: 'tickets' as AdminTabKey, l: `เรื่องร้องเรียน (${activeTicketBadgeCount})` }]
       : []),
     ...(hasAdminPerm('manage_admins')
       ? [{ k: 'admins' as AdminTabKey, l: 'จัดการผู้ดูแลระบบ' }]
@@ -231,7 +241,7 @@ export function AdminPage() {
       </div>
 
       {/* SUPPORT TICKETS CENTER */}
-      {activeTab === 'tickets' && hasAdminPerm('manage_tickets') && <AdminTicketsTab />}
+      {activeTab === 'tickets' && canViewTicketsTab && <AdminTicketsTab />}
 
       {/* 2-LEVEL ADMIN MANAGEMENT */}
       {activeTab === 'admins' && hasAdminPerm('manage_admins') && <AdminManagementTab />}
