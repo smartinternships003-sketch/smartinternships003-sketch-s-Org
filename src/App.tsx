@@ -37,6 +37,7 @@ const MIGRATION_FILES = [
   'supabase/migrations/0008_tickets_and_admin_permissions.sql',
   'supabase/migrations/0009_sync_email_verified_and_report_alerts.sql',
   'supabase/migrations/0010_study_group_company_geo_attendance_tickets.sql',
+  'supabase/migrations/0011_strict_rbac_matching_and_anonymous_complaints.sql',
 ];
 
 class ErrorBoundary extends React.Component<
@@ -182,13 +183,38 @@ function AppRoutes() {
           <Route path="/tickets" element={<TicketsPage />} />
           <Route path="/tickets/:ticketId" element={<TicketDetailPage />} />
           <Route path="/reports" element={<ReportsPage />} />
-          <Route path="/admin" element={<AdminPage />} />
+          <Route
+            path="/admin"
+            element={
+              <RequireAdminRoute>
+                <AdminPage />
+              </RequireAdminRoute>
+            }
+          />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </AppLayout>
       <ToastContainer />
     </>
   );
+}
+
+function RequireAdminRoute({ children }: { children: React.ReactNode }) {
+  const { canAccessAdminPanel } = useApp();
+  if (!canAccessAdminPanel) {
+    return (
+      <div className="max-w-lg mx-auto py-16 text-center space-y-3">
+        <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center">
+          <AlertCircle size={24} />
+        </div>
+        <h1 className="text-lg font-bold text-[#172033]">ไม่มีสิทธิ์เข้าถึงหน้านี้</h1>
+        <p className="text-xs text-[#5B677D]">
+          หน้าศูนย์บริหารจัดการระบบสงวนไว้สำหรับผู้ดูแลระบบ (Admin) และผู้ดูแลระบบสูงสุด (Super Admin) เท่านั้น
+        </p>
+      </div>
+    );
+  }
+  return <>{children}</>;
 }
 
 export default function App() {

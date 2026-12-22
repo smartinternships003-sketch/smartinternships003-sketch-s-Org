@@ -11,6 +11,8 @@ import {
   ArrowLeftRight,
   Settings,
   MapPin,
+  AlertTriangle,
+  RefreshCw,
   ShieldCheck,
   ExternalLink,
   X,
@@ -28,7 +30,7 @@ import { Modal, PageHeader, StatusText, VerifiedBadge } from '../components/ui/C
 import { LocationPickerMap, type LatLngValue } from '../components/maps/LocationPickerMap';
 import { AdminTicketsTab } from '../components/admin/AdminTicketsTab';
 import { AdminManagementTab } from '../components/admin/AdminManagementTab';
-import type { CompanyBranch, DepartmentName, StudyLevel, UserRole } from '../types';
+import type { CompanyBranch, DepartmentName, StudyLevel, SuspiciousMatchItem, UserRole } from '../types';
 
 export function AdminPage() {
   const {
@@ -57,6 +59,7 @@ export function AdminPage() {
     adminTransferMentor,
     adminReassignTeacher,
     adminImportUsers,
+    getSuspiciousMatches,
     canAccessAdminPanel,
     hasAdminPerm,
     pendingAdminTicketCount,
@@ -72,12 +75,16 @@ export function AdminPage() {
     | 'groups'
     | 'rounds'
     | 'transfer'
+    | 'suspicious'
     | 'criteria'
     | 'settings'
     | 'audit';
   const [tab, setTab] = useState<AdminTabKey>('tickets');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchNote, setBatchNote] = useState('');
+  const [suspiciousMatches, setSuspiciousMatches] = useState<SuspiciousMatchItem[]>([]);
+  const [loadingSuspicious, setLoadingSuspicious] = useState(false);
+  const [suspiciousLoaded, setSuspiciousLoaded] = useState(false);
 
   // Study Groups form (real data loaded from Supabase via AppContext)
   const [sgDept, setSgDept] = useState<DepartmentName>(DEPARTMENTS[0]);
@@ -168,6 +175,9 @@ export function AdminPage() {
     ...(hasAdminPerm('manage_students') || hasAdminPerm('manage_teachers')
       ? [{ k: 'transfer' as AdminTabKey, l: 'เปลี่ยนครู / ย้ายบริษัท' }]
       : []),
+    ...(hasAdminPerm('manage_students') || currentUser?.isSuperAdmin
+      ? [{ k: 'suspicious' as AdminTabKey, l: 'ตรวจสอบการจับคู่ผิดปกติ' }]
+      : []),
     ...(hasAdminPerm('manage_settings')
       ? [
           { k: 'criteria' as AdminTabKey, l: 'เกณฑ์ประเมิน' },
@@ -182,6 +192,27 @@ export function AdminPage() {
   const activeTab: AdminTabKey = allowedTabs.some((item) => item.k === tab)
     ? tab
     : allowedTabs[0]?.k ?? 'tickets';
+
+  const loadSuspiciousMatches = async () => {
+    setLoadingSuspicious(true);
+    try {
+      const items = await getSuspiciousMatches();
+      setSuspiciousMatches(items);
+      setSuspiciousLoaded(true);
+    } finally {
+      setLoadingSuspicious(false);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      activeTab === 'suspicious' &&
+      !suspiciousLoaded &&
+      (hasAdminPerm('manage_students') || currentUser?.isSuperAdmin)
+    ) {
+      loadSuspiciousMatches();
+    }
+  }, [activeTab, currentUser?.isSuperAdmin, suspiciousLoaded]);
 
   if (!currentUser || !canAccessAdminPanel) {
     return (
@@ -816,6 +847,87 @@ export function AdminPage() {
                 ยืนยันเปลี่ยนครูนิเทศ
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUSPICIOUS LEGACY MATCHES REVIEW (NON-DESTRUCTIVE) */}
+      {activeTab === 'suspicious' && (hasAdminPerm('manage_students') || currentUser.isSuperAdmin) && (
+        <div className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
+          <div className="p-4 border-b border-[#E6EAF2] flex flex-wrap items-center justify-between gap-3 bg-[#FFFBEB]/60">
+            <div className="space-y-0.5">
+              <h2 className="text-sm font-semibold text-[#92400E] flex items-center gap-2">
+                <AlertTriangle size={16} /> ตรวจสอบการจับคู่ผิดปกติ / ข้อมูลเดิม
+              </h2>
+              <p className="text-[11px] text-[#92400E]/80">
+                แสดงรายการจับคู่ที่อาจไม่มีคำขอที่พี่เลี้ยงยืนยัน, จับคู่ซ้ำซ้อน หรือพี่เลี้ยงยังไม่ผ่านการยืนยัน ระบบจะไม่ลบข้อมูลเดิมโดยอัตโนมัติ
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={loadingSuspicious}
+              onClick={loadSuspiciousMatches}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#FDE68A] bg-white hover:bg-[#FFFBEB] text-xs font-semibold text-[#92400E] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw size={13} className={loadingSuspicious ? 'animate-spin' : ''} /> ตรวจสอบอีกครั้ง
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-[#F8FAFC] text-xs text-[#5B677D] border-b border-[#E6EAF2]">
+                <tr>
+                  <th className="py-3 px-4 font-semibold">นักศึกษา</th>
+                  <th className="py-3 px-4 font-semibold">พี่เลี้ยง</th>
+                  <th className="py-3 px-4 font-semibold">สถานประกอบการ / สาขา</th>
+                  <th className="py-3 px-4 font-semibold">สาเหตุที่ถูกแจ้งเตือน</th>
+                  <th className="py-3 px-4 font-semibold">วันที่สร้างรายการ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E6EAF2]">
+                {loadingSuspicious ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-xs text-[#7A869A]">
+                      กำลังตรวจสอบข้อมูลการจับคู่...
+                    </td>
+                  </tr>
+                ) : suspiciousMatches.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-xs text-[#059669] font-medium">
+                      ไม่พบรายการจับคู่ผิดปกติในระบบ
+                    </td>
+                  </tr>
+                ) : (
+                  suspiciousMatches.map((m) => {
+                    const student = getProfileById(m.studentId);
+                    const mentor = getProfileById(m.mentorId);
+                    const branch = getBranchById(m.companyBranchId);
+                    return (
+                      <tr key={m.matchId} className="hover:bg-[#F8FAFC]">
+                        <td className="py-3 px-4 text-xs">
+                          <p className="font-semibold text-[#172033]">{student?.fullName || m.studentId}</p>
+                          {student?.studentCode && <p className="text-[#7A869A]">{student.studentCode}</p>}
+                        </td>
+                        <td className="py-3 px-4 text-xs">
+                          <p className="font-medium text-[#172033]">{mentor?.fullName || m.mentorId}</p>
+                          {mentor && (
+                            <span className={mentor.isVerified ? 'text-[#059669]' : 'text-[#B45309]'}>
+                              {mentor.isVerified ? 'ยืนยันตัวตนแล้ว' : 'ยังไม่ยืนยันตัวตน'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-[#5B677D]">
+                          {branch ? `${branch.companyName} — ${branch.branchName}` : m.companyBranchId}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-[#B45309] font-medium">{m.reason}</td>
+                        <td className="py-3 px-4 text-xs text-[#5B677D] whitespace-nowrap">
+                          {formatThaiDate(m.createdAt)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
       )}

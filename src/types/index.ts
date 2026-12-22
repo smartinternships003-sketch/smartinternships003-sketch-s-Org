@@ -387,14 +387,35 @@ export interface Announcement {
 
 export interface ConfidentialReport {
   id: string;
-  reporterId: string;
+  reporterId: string | null;
   reporterName: string;
   category: string;
   subject: string;
   details: string;
   isAnonymous: boolean;
+  complaintType?: 'normal' | 'confidential' | 'anonymous';
   status: 'open' | 'reviewing' | 'resolved' | 'closed';
   adminResponse?: string;
+  createdAt: string;
+}
+
+export interface MatchingStudentCandidate {
+  id: string;
+  fullName: string;
+  studentCode?: string;
+  department?: string;
+  studyLevel?: string;
+  studyGroup?: string;
+  isVerified: boolean;
+}
+
+export interface SuspiciousMatchItem {
+  matchId: string;
+  studentId: string;
+  mentorId: string;
+  companyBranchId: string;
+  roundId: string;
+  reason: string;
   createdAt: string;
 }
 

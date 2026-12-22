@@ -32,6 +32,7 @@ interface NavEntry {
   label: string;
   icon: React.ComponentType<{ size?: number; className?: string }>;
   adminOnly?: boolean;
+  hideForRoles?: Array<'student' | 'mentor' | 'teacher' | 'admin'>;
 }
 
 const NAV_ITEMS: NavEntry[] = [
@@ -41,7 +42,7 @@ const NAV_ITEMS: NavEntry[] = [
   { to: '/logs', label: 'บันทึกประจำวัน', icon: BookOpen },
   { to: '/tasks', label: 'งานและส่งงาน', icon: ClipboardList },
   { to: '/leave', label: 'การลาฝึกงาน', icon: CalendarOff },
-  { to: '/supervision', label: 'การนิเทศ', icon: MapPin },
+  { to: '/supervision', label: 'การนิเทศ', icon: MapPin, hideForRoles: ['mentor'] },
   { to: '/evaluation', label: 'ประเมินผล', icon: Award },
   { to: '/notifications', label: 'การแจ้งเตือน', icon: Bell },
   { to: '/chat', label: 'แชตและประกาศ', icon: MessageSquare },
@@ -90,9 +91,13 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
 
   if (!currentUser) return null;
 
-  const visibleNav = NAV_ITEMS.filter(
-    (item) => !item.adminOnly || canAccessAdminPanel
-  );
+  const visibleNav = NAV_ITEMS.filter((item) => {
+    if (item.adminOnly && !canAccessAdminPanel) return false;
+    if (item.hideForRoles && item.hideForRoles.includes(currentUser.role) && !currentUser.isSuperAdmin) {
+      return false;
+    }
+    return true;
+  });
 
   const recentNotifications = notifications.slice(0, 8);
 

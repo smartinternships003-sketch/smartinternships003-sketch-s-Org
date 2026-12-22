@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ChevronRight,
+  Lock,
   MessageSquareText,
   Plus,
   RefreshCw,
@@ -35,6 +36,7 @@ export function TicketsPage() {
     getProfileById,
     refreshAllData,
     createTicket,
+    submitConfidentialReport,
     adminRespondReport,
     toast,
   } = useApp();
@@ -55,6 +57,14 @@ export function TicketsPage() {
   const [replyStatus, setReplyStatus] = useState<ConfidentialReport['status']>('reviewing');
   const [replyText, setReplyText] = useState('');
   const [isReplyingReport, setIsReplyingReport] = useState(false);
+
+  const [confOpen, setConfOpen] = useState(false);
+  const [confMode, setConfMode] = useState<'normal' | 'confidential' | 'anonymous'>('confidential');
+  const [confCategory, setConfCategory] = useState<string>(TICKET_CATEGORIES[6]);
+  const [confSubject, setConfSubject] = useState('');
+  const [confDetails, setConfDetails] = useState('');
+  const [confError, setConfError] = useState<string | null>(null);
+  const [isSubmittingConf, setIsSubmittingConf] = useState(false);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | TicketStatus>('all');
@@ -192,6 +202,16 @@ export function TicketsPage() {
               className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#334155] cursor-pointer whitespace-nowrap"
             >
               <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} /> รีเฟรช
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfError(null);
+                setConfOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-[#FBCFE8] bg-[#FDF2F8] hover:bg-[#FCE7F3] text-[#9D174D] text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Lock size={15} /> ส่งเรื่องลับ / ไม่ระบุตัวตน
             </button>
             <button
               type="button"
@@ -464,10 +484,10 @@ export function TicketsPage() {
         <div className="bg-white rounded-xl border border-[#FBCFE8] overflow-hidden">
           <div className="px-5 py-3.5 border-b border-[#FBCFE8] bg-[#FDF2F8]/60">
             <h3 className="text-sm font-semibold text-[#9D174D] flex items-center gap-2">
-              <ShieldAlert size={16} /> เรื่องร้องเรียนแบบลับ / รายการเดิม ({visibleConfidentialReports.length})
+              <ShieldAlert size={16} /> เรื่องร้องเรียนแบบลับ / ไม่ระบุตัวตน ({visibleConfidentialReports.length})
             </h3>
             <p className="text-[11px] text-[#9D174D]/80 mt-0.5">
-              รายการที่ส่งไว้ก่อนแยกระบบร้องเรียนออกจากหน้าแชต สามารถกดเปิดอ่าน{isTicketAdmin ? 'และบันทึกการตอบกลับได้ทันที' : 'รายละเอียดและดูคำตอบกลับได้'}
+              รวมเรื่องร้องเรียนแบบลับ แบบไม่ระบุตัวตน และรายการเดิม สามารถกดเปิดอ่าน{isTicketAdmin ? 'และบันทึกการตอบกลับได้' : 'รายละเอียดและดูคำตอบกลับได้'}
             </p>
           </div>
           <div className="divide-y divide-[#E6EAF2]">
@@ -489,9 +509,16 @@ export function TicketsPage() {
                       tone={r.status === 'resolved' ? 'green' : r.status === 'reviewing' ? 'amber' : r.status === 'closed' ? 'gray' : 'pink'}
                       label={r.status === 'resolved' ? 'แก้ไขแล้ว' : r.status === 'reviewing' ? 'กำลังตรวจสอบ' : r.status === 'closed' ? 'ปิดเรื่อง' : 'เปิดเรื่อง'}
                     />
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-[#FDF2F8] text-[#9D174D]">
+                      {r.isAnonymous || r.complaintType === 'anonymous'
+                        ? 'ไม่ระบุตัวตน'
+                        : r.complaintType === 'normal'
+                        ? 'ปกติ'
+                        : 'แบบลับ'}
+                    </span>
                   </div>
                   <p className="text-xs text-[#5B677D]">
-                    {r.category} · {r.reporterName} · {formatBangkokDateTime(r.createdAt)}
+                    {r.category} · {r.isAnonymous || r.complaintType === 'anonymous' ? 'ไม่เปิดเผยตัวตน' : r.reporterName} · {formatBangkokDateTime(r.createdAt)}
                   </p>
                   <p className="text-xs text-[#334155] line-clamp-1">{r.details}</p>
                 </div>
@@ -528,7 +555,20 @@ export function TicketsPage() {
           >
             <div className="text-xs text-[#5B677D] space-y-1">
               <p><strong>ประเภท:</strong> {activeReport.category}</p>
-              <p><strong>ผู้แจ้ง:</strong> {activeReport.reporterName}</p>
+              <p>
+                <strong>ระดับความเป็นส่วนตัว:</strong>{' '}
+                {activeReport.isAnonymous || activeReport.complaintType === 'anonymous'
+                  ? 'ไม่ระบุตัวตน'
+                  : activeReport.complaintType === 'normal'
+                  ? 'ปกติ'
+                  : 'แบบลับ'}
+              </p>
+              <p>
+                <strong>ผู้แจ้ง:</strong>{' '}
+                {activeReport.isAnonymous || activeReport.complaintType === 'anonymous'
+                  ? 'ไม่เปิดเผยตัวตน'
+                  : activeReport.reporterName}
+              </p>
               <p><strong>วันที่ส่ง:</strong> {formatBangkokDateTime(activeReport.createdAt)}</p>
             </div>
             <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] text-sm text-[#172033] whitespace-pre-wrap leading-relaxed">
@@ -601,6 +641,179 @@ export function TicketsPage() {
             )}
           </form>
         )}
+      </Modal>
+
+      {/* Confidential / Anonymous Complaint Modal */}
+      <Modal
+        open={confOpen}
+        title="ส่งเรื่องร้องเรียนแบบลับ / ไม่ระบุตัวตน"
+        onClose={() => !isSubmittingConf && setConfOpen(false)}
+        maxWidth="max-w-xl"
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (isSubmittingConf) return;
+            setConfError(null);
+            if (!confSubject.trim()) {
+              setConfError('กรุณาระบุหัวข้อเรื่องร้องเรียน');
+              return;
+            }
+            if (!confDetails.trim()) {
+              setConfError('กรุณาระบุรายละเอียดของเรื่องร้องเรียน');
+              return;
+            }
+            setIsSubmittingConf(true);
+            try {
+              const res = await submitConfidentialReport({
+                category: confCategory,
+                subject: confSubject.trim(),
+                details: confDetails.trim(),
+                isAnonymous: confMode === 'anonymous',
+                complaintType: confMode,
+              });
+              if (!res.ok) {
+                setConfError(res.error || 'ส่งเรื่องร้องเรียนไม่สำเร็จ');
+                return;
+              }
+              setConfSubject('');
+              setConfDetails('');
+              setConfCategory(TICKET_CATEGORIES[6]);
+              setConfMode('confidential');
+              setConfOpen(false);
+            } finally {
+              setIsSubmittingConf(false);
+            }
+          }}
+          className="space-y-4"
+        >
+          {confError && (
+            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#B91C1C]">
+              {confError}
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-2">
+              รูปแบบความเป็นส่วนตัว <span className="text-[#DC2626]">*</span>
+            </label>
+            <div className="grid sm:grid-cols-3 gap-2">
+              {[
+                {
+                  key: 'normal' as const,
+                  title: 'ปกติ',
+                  desc: 'แสดงชื่อผู้แจ้งตามปกติ',
+                },
+                {
+                  key: 'confidential' as const,
+                  title: 'แบบลับ',
+                  desc: 'เห็นเฉพาะผู้ดูแลที่มีสิทธิ์',
+                },
+                {
+                  key: 'anonymous' as const,
+                  title: 'ไม่ระบุตัวตน',
+                  desc: 'ไม่บันทึกชื่อและรหัสบัญชี',
+                },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setConfMode(opt.key)}
+                  className={`text-left p-3 rounded-lg border transition-colors cursor-pointer ${
+                    confMode === opt.key
+                      ? 'border-[#DB2777] bg-[#FDF2F8] text-[#9D174D]'
+                      : 'border-[#E6EAF2] bg-white text-[#334155] hover:bg-[#F8FAFC]'
+                  }`}
+                >
+                  <p className="text-xs font-semibold">{opt.title}</p>
+                  <p className="text-[11px] opacity-80 mt-0.5">{opt.desc}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-1">
+              ประเภทเรื่องร้องเรียน <span className="text-[#DC2626]">*</span>
+            </label>
+            <select
+              value={confCategory}
+              onChange={(e) => setConfCategory(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            >
+              {TICKET_CATEGORIES.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-1">
+              หัวข้อเรื่องร้องเรียน <span className="text-[#DC2626]">*</span>
+            </label>
+            <input
+              required
+              maxLength={200}
+              value={confSubject}
+              onChange={(e) => setConfSubject(e.target.value)}
+              placeholder="ระบุหัวข้อเรื่องโดยย่อ"
+              className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[#172033] mb-1">
+              รายละเอียด <span className="text-[#DC2626]">*</span>
+            </label>
+            <textarea
+              required
+              rows={5}
+              value={confDetails}
+              onChange={(e) => setConfDetails(e.target.value)}
+              placeholder="อธิบายเหตุการณ์หรือข้อมูลที่ต้องการแจ้ง..."
+              className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] focus:outline-none focus:ring-2 focus:ring-[#93C5FD]"
+            />
+          </div>
+
+          {confMode === 'anonymous' ? (
+            <div className="p-3 rounded-lg bg-[#FDF2F8] border border-[#FBCFE8] text-[11px] text-[#9D174D] space-y-1">
+              <p className="font-semibold">การคุ้มครองความเป็นส่วนตัวแบบไม่ระบุตัวตน</p>
+              <p>
+                ระบบจะไม่บันทึกชื่อ อีเมล หรือรหัสผู้ใช้ของคุณลงในรายการเรื่องร้องเรียนและประวัติการใช้งาน (Audit Log) ผู้ดูแลระบบและ Super Admin จะไม่สามารถดูชื่อผู้แจ้งจากหน้าจอ, API หรือฐานข้อมูลได้
+              </p>
+              <p className="opacity-85">
+                หมายเหตุ: เนื่องจากไม่เก็บตัวตนผู้ส่ง เรื่องนี้จึงไม่ปรากฏในรายการติดตามส่วนตัวของคุณ และไม่สามารถแจ้งผลกลับรายบุคคลได้ รวมถึงไม่สามารถรับประกันการปกปิดในระดับบันทึกการเชื่อมต่อของโครงสร้างพื้นฐานเซิร์ฟเวอร์ภายนอก
+              </p>
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg bg-[#EFF6FF]/70 border border-[#BFDBFE] text-[11px] text-[#1E40AF]">
+              {confMode === 'confidential'
+                ? 'เรื่องร้องเรียนแบบลับจะเข้าถึงได้เฉพาะตัวคุณและผู้ดูแลระบบที่มีสิทธิ์จัดการเรื่องร้องเรียนเท่านั้น'
+                : 'เรื่องนี้จะบันทึกชื่อผู้แจ้งเพื่อให้ผู้ดูแลระบบสามารถติดต่อและแจ้งผลการดำเนินการกลับได้'}
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[#E6EAF2]">
+            <button
+              type="button"
+              disabled={isSubmittingConf}
+              onClick={() => setConfOpen(false)}
+              className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-[#172033] text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              ยกเลิก
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmittingConf}
+              className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+            >
+              <Lock size={14} />
+              {isSubmittingConf ? 'กำลังส่งเรื่อง...' : 'ส่งเรื่อง'}
+            </button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

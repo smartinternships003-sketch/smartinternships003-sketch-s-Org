@@ -395,9 +395,16 @@ export function AdminTicketsTab() {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-semibold text-[#172033]">{r.subject}</span>
                       <StatusText tone={meta.tone} label={meta.label} />
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-[#FDF2F8] text-[#9D174D]">
+                        {r.isAnonymous || r.complaintType === 'anonymous'
+                          ? 'ไม่ระบุตัวตน'
+                          : r.complaintType === 'normal'
+                          ? 'ปกติ'
+                          : 'แบบลับ'}
+                      </span>
                     </div>
                     <p className="text-xs text-[#5B677D]">
-                      {r.category} · {r.reporterName} · {formatBangkokDateTime(r.createdAt)}
+                      {r.category} · {r.isAnonymous || r.complaintType === 'anonymous' ? 'ไม่เปิดเผยตัวตน' : r.reporterName} · {formatBangkokDateTime(r.createdAt)}
                     </p>
                     <p className="text-xs text-[#334155] line-clamp-1">{r.details}</p>
                   </div>
@@ -422,7 +429,20 @@ export function AdminTicketsTab() {
           <form onSubmit={handleSaveReportResponse} className="space-y-4">
             <div className="text-xs text-[#5B677D] space-y-1">
               <p><strong>ประเภท:</strong> {activeReport.category}</p>
-              <p><strong>ผู้แจ้ง:</strong> {activeReport.reporterName}</p>
+              <p>
+                <strong>ระดับความเป็นส่วนตัว:</strong>{' '}
+                {activeReport.isAnonymous || activeReport.complaintType === 'anonymous'
+                  ? 'ไม่ระบุตัวตน'
+                  : activeReport.complaintType === 'normal'
+                  ? 'ปกติ'
+                  : 'แบบลับ'}
+              </p>
+              <p>
+                <strong>ผู้แจ้ง:</strong>{' '}
+                {activeReport.isAnonymous || activeReport.complaintType === 'anonymous'
+                  ? 'ไม่เปิดเผยตัวตน'
+                  : activeReport.reporterName}
+              </p>
               <p><strong>วันที่ส่ง:</strong> {formatBangkokDateTime(activeReport.createdAt)}</p>
             </div>
             <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] text-sm text-[#172033] whitespace-pre-wrap leading-relaxed">

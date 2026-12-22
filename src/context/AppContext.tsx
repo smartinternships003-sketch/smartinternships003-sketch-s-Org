@@ -24,7 +24,9 @@ import type {
   MatchInviteCode,
   MatchRequest,
   MatchType,
+  MatchingStudentCandidate,
   MentorMatch,
+  SuspiciousMatchItem,
   NotificationItem,
   Profile,
   ReviewStatus,
@@ -189,12 +191,14 @@ interface AppContextValue {
   adminReassignTeacher: (studentId: string, newTeacherId: string, reason: string) => Promise<void>;
   adminImportUsers: (rows: Array<{ email: string; fullName: string; role: UserRole; department?: DepartmentName; studyLevel?: StudyLevel; studentCode?: string }>) => Promise<{ ok: boolean; message: string }>;
 
-  // Independent Matching
+  // Independent Matching (STRICT server-side RPCs)
   createMatchRequest: (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => Promise<void>;
   respondMatchRequest: (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => Promise<void>;
   createInviteCode: (type: MatchType, branchId?: string) => Promise<MatchInviteCode | null>;
   redeemInviteCode: (code: string) => Promise<{ ok: boolean; message: string }>;
   configureMentorSchedule: (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => Promise<void>;
+  searchStudentsForMatching: (query: string) => Promise<MatchingStudentCandidate[]>;
+  getSuspiciousMatches: () => Promise<SuspiciousMatchItem[]>;
 
   // Attendance
   checkInAttendance: (payload: {
@@ -244,7 +248,7 @@ interface AppContextValue {
   markNotificationRead: (id: string) => Promise<void>;
   sendChatMessage: (roomId: string, content: string, fileName?: string, fileType?: string) => Promise<void>;
   createAnnouncement: (title: string, body: string, targetRoles: UserRole[], isPinned: boolean) => Promise<void>;
-  submitConfidentialReport: (payload: { category: string; subject: string; details: string; isAnonymous: boolean }) => Promise<void>;
+  submitConfidentialReport: (payload: { category: string; subject: string; details: string; isAnonymous: boolean; complaintType?: 'normal' | 'confidential' | 'anonymous' }) => Promise<{ ok: boolean; error?: string }>;
   adminRespondReport: (id: string, status: ConfidentialReport['status'], response: string) => Promise<void>;
 
   // Checklist
@@ -1073,18 +1077,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
 
       setConfidentialReports(
-        (confRes.data ?? []).map((r: Record<string, unknown>) => ({
-          id: String(r.id),
-          reporterId: String(r.reporter_id),
-          reporterName: r.is_anonymous ? 'ไม่เปิดเผยตัวตน' : pName(r.reporter_id),
-          category: String(r.category),
-          subject: String(r.subject),
-          details: String(r.details),
-          isAnonymous: Boolean(r.is_anonymous),
-          status: (r.status as ConfidentialReport['status']) ?? 'open',
-          adminResponse: r.admin_response ? String(r.admin_response) : undefined,
-          createdAt: String(r.created_at),
-        }))
+        (confRes.data ?? []).map((r: Record<string, unknown>) => {
+          const isAnon = Boolean(r.is_anonymous);
+          return {
+            id: String(r.id),
+            reporterId: isAnon ? null : r.reporter_id ? String(r.reporter_id) : null,
+            reporterName: isAnon ? 'ไม่เปิดเผยตัวตน' : pName(r.reporter_id),
+            category: String(r.category),
+            subject: String(r.subject),
+            details: String(r.details),
+            isAnonymous: isAnon,
+            complaintType:
+              (r.complaint_type as ConfidentialReport['complaintType']) ??
+              (isAnon ? 'anonymous' : 'confidential'),
+            status: (r.status as ConfidentialReport['status']) ?? 'open',
+            adminResponse: r.admin_response ? String(r.admin_response) : undefined,
+            createdAt: String(r.created_at),
+          };
+        })
       );
 
       setSupervisions(
@@ -2026,7 +2036,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient]
   );
 
-  // --- Independent Matching ---
+  // --- Independent Matching (STRICT server-side RPCs) ---
   const createMatchRequest = useCallback(
     async (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => {
       const client = requireClient();
@@ -2041,20 +2051,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'ส่งคำขอไม่สำเร็จ', !targetCheck.ok ? targetCheck.error : !studentCheck.ok ? studentCheck.error : !roundCheck.ok ? roundCheck.error : '');
         return;
       }
-      const { error } = await client.from('match_requests').insert({
-        match_type: type,
-        requester_id: currentUser.id,
-        target_id: targetCheck.value,
-        student_id: studentCheck.value,
-        company_branch_id: nullableUuid(branchId),
-        round_id: roundCheck.value,
-        status: 'pending',
-        message: message ?? 'ส่งคำขอจับคู่ผ่านระบบ Smart Internship',
+      const { error } = await client.rpc('create_match_request_secure', {
+        p_match_type: type,
+        p_target_id: targetCheck.value,
+        p_student_id: studentCheck.value,
+        p_company_branch_id: nullableUuid(branchId),
+        p_round_id: roundCheck.value,
+        p_message: message ?? 'ส่งคำขอจับคู่ผ่านระบบ Smart Internship',
       });
       if (error) toast('error', 'ส่งคำขอไม่สำเร็จ', error.message);
       else {
         await refreshAllData();
-        toast('success', 'ส่งคำขอจับคู่เรียบร้อย');
+        toast('success', 'ส่งคำขอจับคู่เรียบร้อย (สถานะ: รอพิจารณา)');
       }
     },
     [activeRound, currentUser, refreshAllData, requireClient, toast]
@@ -2069,52 +2077,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'ดำเนินการไม่สำเร็จ', reqCheck.error);
         return;
       }
-      const req = matchRequests.find((r) => r.id === reqCheck.value);
-      if (!req) return;
-      const { error } = await client
-        .from('match_requests')
-        .update({ status: action, response_note: nullableText(note), responded_at: new Date().toISOString() })
-        .eq('id', reqCheck.value);
+      const { error } = await client.rpc('respond_match_request_secure', {
+        p_request_id: reqCheck.value,
+        p_action: action,
+        p_note: nullableText(note),
+      });
       if (error) {
         toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
         return;
       }
-      if (action === 'accepted') {
-        if (req.matchType === 'teacher_student') {
-          const { error: mErr } = await client.from('teacher_student_matches').insert({
-            teacher_id: req.requesterId === req.studentId ? req.targetId : req.requesterId,
-            student_id: req.studentId,
-            round_id: req.roundId,
-            status: 'accepted',
-          });
-          if (mErr) {
-            toast('error', 'สร้างความสัมพันธ์ครูนิเทศไม่สำเร็จ', mErr.message);
-            return;
-          }
-        } else {
-          const mentorId = req.targetId === req.studentId ? req.requesterId : req.targetId;
-          const branchId = nullableUuid(req.companyBranchId) ?? nullableUuid(getProfileById(mentorId)?.companyBranchId);
-          if (!branchId) {
-            toast('error', 'ไม่สามารถยืนยันการจับคู่ได้', 'ไม่พบสาขาสถานประกอบการของพี่เลี้ยง');
-            return;
-          }
-          const { error: mErr } = await client.from('mentor_student_matches').insert({
-            mentor_id: mentorId,
-            student_id: req.studentId,
-            company_branch_id: branchId,
-            round_id: req.roundId,
-            status: 'accepted',
-          });
-          if (mErr) {
-            toast('error', 'สร้างความสัมพันธ์พี่เลี้ยงไม่สำเร็จ', mErr.message);
-            return;
-          }
-        }
-      }
       await refreshAllData();
-      toast('success', action === 'accepted' ? 'ยืนยันการจับคู่แล้ว' : 'อัปเดตสถานะคำขอแล้ว');
+      toast(
+        'success',
+        action === 'accepted'
+          ? 'อนุมัติการจับคู่เรียบร้อยแล้ว'
+          : action === 'rejected'
+          ? 'ปฏิเสธคำขอเรียบร้อยแล้ว'
+          : 'ยกเลิกคำขอเรียบร้อยแล้ว'
+      );
     },
-    [getProfileById, matchRequests, refreshAllData, requireClient, toast]
+    [refreshAllData, requireClient, toast]
   );
 
   const createInviteCode = useCallback(
@@ -2175,17 +2157,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => {
       const client = requireClient();
       if (!client) return;
-      const { error } = await client
-        .from('mentor_student_matches')
-        .update({
-          shift_type: cfg.shiftType,
-          work_start_time: cfg.workStartTime,
-          work_end_time: cfg.workEndTime,
-          break_minutes: cfg.breakMinutes,
-          holiday_days: cfg.holidayDays,
-          is_schedule_configured: true,
-        })
-        .eq('id', matchId);
+      const check = requireUuid(matchId, 'รายการจับคู่พี่เลี้ยง');
+      if (!check.ok) {
+        toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', check.error);
+        return;
+      }
+      const { error } = await client.rpc('configure_mentor_schedule_secure', {
+        p_match_id: check.value,
+        p_shift_type: cfg.shiftType,
+        p_work_start_time: cfg.workStartTime,
+        p_work_end_time: cfg.workEndTime,
+        p_break_minutes: cfg.breakMinutes,
+        p_holiday_days: cfg.holidayDays,
+      });
       if (error) toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', error.message);
       else {
         await refreshAllData();
@@ -2194,6 +2178,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [refreshAllData, requireClient, toast]
   );
+
+  const searchStudentsForMatching = useCallback(
+    async (query: string): Promise<MatchingStudentCandidate[]> => {
+      const client = requireClient();
+      if (!client) return [];
+      const { data, error } = await client.rpc('search_students_for_matching', {
+        p_query: query.trim(),
+      });
+      if (error || !Array.isArray(data)) return [];
+      return data.map((row: Record<string, unknown>) => ({
+        id: String(row.id),
+        fullName: String(row.full_name ?? ''),
+        studentCode: row.student_code ? String(row.student_code) : undefined,
+        department: row.department_name ? String(row.department_name) : undefined,
+        studyLevel: row.study_level ? String(row.study_level) : undefined,
+        studyGroup: row.study_group_text ? String(row.study_group_text) : undefined,
+        isVerified: Boolean(row.is_verified),
+      }));
+    },
+    [requireClient]
+  );
+
+  const getSuspiciousMatches = useCallback(async (): Promise<SuspiciousMatchItem[]> => {
+    const client = requireClient();
+    if (!client) return [];
+    const { data, error } = await client.rpc('get_suspicious_matches');
+    if (error || !Array.isArray(data)) return [];
+    return data.map((row: Record<string, unknown>) => ({
+      matchId: String(row.match_id),
+      studentId: String(row.student_id),
+      mentorId: String(row.mentor_id),
+      companyBranchId: String(row.company_branch_id),
+      roundId: String(row.round_id),
+      reason: String(row.reason ?? ''),
+      createdAt: String(row.created_at ?? ''),
+    }));
+  }, [requireClient]);
 
   // --- Attendance (Server-side Haversine verification + Offsite approval) ---
   const checkInAttendance = useCallback(
@@ -2680,21 +2701,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const submitConfidentialReport = useCallback(
-    async (payload: { category: string; subject: string; details: string; isAnonymous: boolean }) => {
+    async (payload: {
+      category: string;
+      subject: string;
+      details: string;
+      isAnonymous: boolean;
+      complaintType?: 'normal' | 'confidential' | 'anonymous';
+    }): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser) return;
-      const { error } = await client.from('confidential_reports').insert({
-        reporter_id: currentUser.id,
-        category: payload.category,
-        subject: payload.subject,
-        details: payload.details,
-        is_anonymous: payload.isAnonymous,
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนส่งเรื่องร้องเรียน' };
+      const cType = payload.isAnonymous ? 'anonymous' : payload.complaintType ?? 'confidential';
+      const { error } = await client.rpc('submit_complaint_report', {
+        p_category: payload.category,
+        p_subject: payload.subject,
+        p_details: payload.details,
+        p_complaint_type: cType,
       });
-      if (error) toast('error', 'ส่งเรื่องไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ส่งเรื่องร้องเรียนแบบเป็นความลับแล้ว');
+      if (error) {
+        toast('error', 'ส่งเรื่องไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
       }
+      await refreshAllData();
+      toast(
+        'success',
+        cType === 'anonymous'
+          ? 'ส่งเรื่องร้องเรียนแบบไม่ระบุตัวตนแล้ว (ระบบไม่บันทึกตัวตนผู้แจ้ง)'
+          : 'ส่งเรื่องร้องเรียนแบบเป็นความลับแล้ว'
+      );
+      return { ok: true };
     },
     [currentUser, refreshAllData, requireClient, toast]
   );
@@ -3147,6 +3181,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createInviteCode,
         redeemInviteCode,
         configureMentorSchedule,
+        searchStudentsForMatching,
+        getSuspiciousMatches,
         checkInAttendance,
         checkOutAttendance,
         reviewOffsiteAttendance,
