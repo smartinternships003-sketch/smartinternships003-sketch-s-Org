@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
-  ArrowLeft,
   Check,
   Clock,
   Crosshair,
@@ -57,7 +56,6 @@ export function AttendancePage() {
     reviewAttendanceCorrection,
     toast,
   } = useApp();
-  const navigate = useNavigate();
 
   const [coords, setCoords] = useState<{ lat: number; lng: number; accuracyM: number } | null>(null);
   const [locating, setLocating] = useState(false);
@@ -291,31 +289,22 @@ export function AttendancePage() {
 
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5B677D] hover:text-[#1D4ED8] cursor-pointer"
-        >
-          <ArrowLeft size={14} /> ย้อนกลับ
-        </button>
-        <PageHeader
-          title="ลงเวลาฝึกงาน (GPS Attendance)"
-          subtitle="ตรวจสอบพิกัด GPS ระยะห่างจากหมุดสถานประกอบการบนเซิร์ฟเวอร์ รองรับลงเวลานอกพื้นที่พร้อมแนบหลักฐาน"
-          actions={
-            isStudent && (
-              <button
-                type="button"
-                disabled={!mentorMatch}
-                onClick={() => setCorrOpen(true)}
-                className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] disabled:opacity-50 text-xs font-semibold cursor-pointer whitespace-nowrap"
-              >
-                ขอแก้ไขเวลาย้อนหลัง (ไม่เกิน 3 วัน)
-              </button>
-            )
-          }
-        />
-      </div>
+      <PageHeader
+        title="ลงเวลาฝึกงาน (GPS Attendance)"
+        subtitle="ตรวจสอบพิกัด GPS ระยะห่างจากหมุดสถานประกอบการบนเซิร์ฟเวอร์ รองรับลงเวลานอกพื้นที่พร้อมแนบหลักฐาน"
+        actions={
+          isStudent && (
+            <button
+              type="button"
+              disabled={!mentorMatch}
+              onClick={() => setCorrOpen(true)}
+              className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] disabled:opacity-50 text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              ขอแก้ไขเวลาย้อนหลัง (ไม่เกิน 3 วัน)
+            </button>
+          )
+        }
+      />
 
       {/* Warning banner when student has no mentor */}
       {isStudent && !mentorMatch && (

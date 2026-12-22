@@ -97,6 +97,11 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       return false;
     }
     return true;
+  }).map((item) => {
+    if (item.to === '/matching' && currentUser.role === 'teacher') {
+      return { ...item, label: 'จับคู่นักศึกษา' };
+    }
+    return item;
   });
 
   const recentNotifications = notifications.slice(0, 8);

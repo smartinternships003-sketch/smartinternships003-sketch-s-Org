@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import {
-  ArrowLeft,
   Building2,
   CheckCircle2,
   Clock,
@@ -49,7 +47,6 @@ export function ProfilePage() {
     logout,
     toast,
   } = useApp();
-  const navigate = useNavigate();
 
   const [fullName, setFullName] = useState(currentUser?.fullName ?? '');
   const [phone, setPhone] = useState(currentUser?.phone ?? '');
@@ -294,19 +291,10 @@ export function ProfilePage() {
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
-      <div className="space-y-2">
-        <button
-          type="button"
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5B677D] hover:text-[#1D4ED8] cursor-pointer"
-        >
-          <ArrowLeft size={14} /> ย้อนกลับ
-        </button>
-        <PageHeader
-          title="โปรไฟล์และการยืนยันตัวตน"
-          subtitle="เมื่อกรอกข้อมูลครบ 100% และยืนยันอีเมลแล้ว ระบบจะส่งคำขออนุมัติไปยังผู้ดูแลระบบอัตโนมัติ"
-        />
-      </div>
+      <PageHeader
+        title="โปรไฟล์และการยืนยันตัวตน"
+        subtitle="เมื่อกรอกข้อมูลครบ 100% และยืนยันอีเมลแล้ว ระบบจะส่งคำขออนุมัติไปยังผู้ดูแลระบบอัตโนมัติ"
+      />
 
       {/* Profile Header & Completion Card */}
       <div className="bg-pastel-hero rounded-xl border border-[#E6EAF2] p-6 flex flex-col sm:flex-row sm:items-center gap-5">

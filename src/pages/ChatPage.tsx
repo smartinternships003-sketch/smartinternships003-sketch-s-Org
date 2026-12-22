@@ -111,7 +111,11 @@ export function ChatPage() {
                 >
                   <div className="text-sm font-semibold text-[#172033]">{r.title}</div>
                   <p className="text-xs text-[#7A869A] mt-0.5">
-                    {r.roomType === 'group' ? 'นักศึกษา · พี่เลี้ยง · ครูนิเทศ' : 'สนทนาส่วนตัว'}
+                    {r.roomType === 'group'
+                      ? 'แชตกลุ่ม 3 ฝ่าย: นักศึกษา · พี่เลี้ยง · ครูนิเทศ'
+                      : r.roomType === 'student_teacher'
+                      ? 'แชตส่วนตัว: ครูนิเทศ · นักศึกษา'
+                      : 'แชตส่วนตัว: พี่เลี้ยง · นักศึกษา'}
                   </p>
                 </button>
               ))

@@ -192,8 +192,8 @@ interface AppContextValue {
   adminImportUsers: (rows: Array<{ email: string; fullName: string; role: UserRole; department?: DepartmentName; studyLevel?: StudyLevel; studentCode?: string }>) => Promise<{ ok: boolean; message: string }>;
 
   // Independent Matching (STRICT server-side RPCs)
-  createMatchRequest: (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => Promise<void>;
-  respondMatchRequest: (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => Promise<void>;
+  createMatchRequest: (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => Promise<{ ok: boolean; requestId?: string; error?: string }>;
+  respondMatchRequest: (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => Promise<{ ok: boolean; error?: string }>;
   createInviteCode: (type: MatchType, branchId?: string) => Promise<MatchInviteCode | null>;
   redeemInviteCode: (code: string) => Promise<{ ok: boolean; message: string }>;
   configureMentorSchedule: (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => Promise<void>;
@@ -1200,6 +1200,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, () => {
         refreshAllData();
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_rooms' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'match_requests' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'teacher_student_matches' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'mentor_student_matches' }, () => {
+        refreshAllData();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
         refreshTickets();
       })
@@ -1958,22 +1970,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', err);
         return;
       }
-      const { error: endErr } = await client
-        .from('mentor_student_matches')
-        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason.trim() })
-        .eq('student_id', sCheck.value)
-        .eq('round_id', rCheck.value)
-        .eq('status', 'accepted');
-      if (endErr) {
-        toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', endErr.message);
-        return;
-      }
-      const { error } = await client.from('mentor_student_matches').insert({
-        student_id: sCheck.value,
-        mentor_id: mCheck.value,
-        company_branch_id: bCheck.value,
-        round_id: rCheck.value,
-        status: 'accepted',
+      const { error } = await client.rpc('admin_transfer_mentor_secure', {
+        p_student_id: sCheck.value,
+        p_new_mentor_id: mCheck.value,
+        p_new_branch_id: bCheck.value,
+        p_round_id: rCheck.value,
+        p_reason: reason.trim(),
       });
       if (error) toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', error.message);
       else {
@@ -1999,21 +2001,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', err);
         return;
       }
-      const { error: endErr } = await client
-        .from('teacher_student_matches')
-        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason.trim() })
-        .eq('student_id', sCheck.value)
-        .eq('round_id', rCheck.value)
-        .eq('status', 'accepted');
-      if (endErr) {
-        toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', endErr.message);
-        return;
-      }
-      const { error } = await client.from('teacher_student_matches').insert({
-        student_id: sCheck.value,
-        teacher_id: tCheck.value,
-        round_id: rCheck.value,
-        status: 'accepted',
+      const { error } = await client.rpc('admin_reassign_teacher_secure', {
+        p_student_id: sCheck.value,
+        p_new_teacher_id: tCheck.value,
+        p_round_id: rCheck.value,
+        p_reason: reason.trim(),
       });
       if (error) toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', error.message);
       else {
@@ -2038,44 +2030,72 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // --- Independent Matching (STRICT server-side RPCs) ---
   const createMatchRequest = useCallback(
-    async (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => {
+    async (
+      type: MatchType,
+      targetId: string,
+      studentId: string,
+      branchId?: string,
+      message?: string
+    ): Promise<{ ok: boolean; requestId?: string; error?: string }> => {
       const client = requireClient();
       if (!client || !currentUser || !activeRound) {
-        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน', 'กรุณาให้ผู้ดูแลระบบเปิดรอบการฝึกงานก่อน');
-        return;
+        const msg = !activeRound
+          ? 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน กรุณาให้ผู้ดูแลระบบเปิดรอบการฝึกงานก่อน'
+          : 'กรุณาเข้าสู่ระบบก่อนส่งคำขอจับคู่';
+        toast('warning', 'ยังไม่สามารถส่งคำขอได้', msg);
+        return { ok: false, error: msg };
       }
       const targetCheck = requireUuid(targetId, 'ผู้รับคำขอ');
       const studentCheck = requireUuid(studentId, 'นักศึกษา');
       const roundCheck = requireUuid(activeRound.id, 'รอบการฝึกงาน');
       if (!targetCheck.ok || !studentCheck.ok || !roundCheck.ok) {
-        toast('error', 'ส่งคำขอไม่สำเร็จ', !targetCheck.ok ? targetCheck.error : !studentCheck.ok ? studentCheck.error : !roundCheck.ok ? roundCheck.error : '');
-        return;
+        const err = !targetCheck.ok
+          ? targetCheck.error
+          : !studentCheck.ok
+          ? studentCheck.error
+          : !roundCheck.ok
+          ? roundCheck.error
+          : 'ข้อมูลไม่ถูกต้อง';
+        toast('error', 'ส่งคำขอไม่สำเร็จ', err);
+        return { ok: false, error: err };
       }
-      const { error } = await client.rpc('create_match_request_secure', {
+      const { data, error } = await client.rpc('create_match_request_secure', {
         p_match_type: type,
         p_target_id: targetCheck.value,
         p_student_id: studentCheck.value,
         p_company_branch_id: nullableUuid(branchId),
         p_round_id: roundCheck.value,
-        p_message: message ?? 'ส่งคำขอจับคู่ผ่านระบบ Smart Internship',
+        p_message: nullableText(message),
       });
-      if (error) toast('error', 'ส่งคำขอไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ส่งคำขอจับคู่เรียบร้อย (สถานะ: รอพิจารณา)');
+      if (error) {
+        toast('error', 'ส่งคำขอไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
       }
+      await refreshAllData();
+      toast(
+        'success',
+        type === 'teacher_student'
+          ? 'ส่งคำขอเป็นครูนิเทศแล้ว'
+          : 'ส่งคำขอเข้าฝึกงานเรียบร้อย',
+        type === 'teacher_student' ? 'สถานะ: รอนักศึกษาตอบรับ' : 'สถานะ: รอพี่เลี้ยงพิจารณา'
+      );
+      return { ok: true, requestId: data ? String(data) : undefined };
     },
     [activeRound, currentUser, refreshAllData, requireClient, toast]
   );
 
   const respondMatchRequest = useCallback(
-    async (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => {
+    async (
+      requestId: string,
+      action: 'accepted' | 'rejected' | 'cancelled',
+      note?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
       const reqCheck = requireUuid(requestId, 'คำขอจับคู่');
       if (!reqCheck.ok) {
         toast('error', 'ดำเนินการไม่สำเร็จ', reqCheck.error);
-        return;
+        return { ok: false, error: reqCheck.error };
       }
       const { error } = await client.rpc('respond_match_request_secure', {
         p_request_id: reqCheck.value,
@@ -2084,17 +2104,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       if (error) {
         toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
-        return;
+        return { ok: false, error: error.message };
       }
       await refreshAllData();
       toast(
         'success',
         action === 'accepted'
-          ? 'อนุมัติการจับคู่เรียบร้อยแล้ว'
+          ? 'ยืนยันการจับคู่เรียบร้อยแล้ว'
           : action === 'rejected'
           ? 'ปฏิเสธคำขอเรียบร้อยแล้ว'
-          : 'ยกเลิกคำขอเรียบร้อยแล้ว'
+          : 'ยกเลิกคำขอเรียบร้อยแล้ว',
+        action === 'accepted' ? 'ระบบสร้างห้องแชตให้อัตโนมัติแล้ว' : undefined
       );
+      return { ok: true };
     },
     [refreshAllData, requireClient, toast]
   );
