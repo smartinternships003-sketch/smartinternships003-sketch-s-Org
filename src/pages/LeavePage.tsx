@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   CalendarDays,
@@ -41,6 +41,7 @@ import {
   resolveCalendarDayInfo,
   type CalendarDayInfo,
 } from '../lib/leave';
+import { WORK_MODE_MAP, computeAttendanceBreakdownLocal, formatMinutesThai } from '../lib/attendance';
 import { STORAGE_BUCKETS, supabase, validateUploadFile } from '../lib/supabase';
 import { Modal, PageHeader, StatusText, UserAvatar } from '../components/ui/Common';
 import type { LeaveRequest, LeaveType } from '../types';
@@ -106,6 +107,7 @@ export function LeavePage() {
     leaveMessages,
     leaveHistory,
     attendance,
+    specialDays,
     mentorMatches,
     teacherMatches,
     getProfileById,
@@ -281,8 +283,15 @@ export function LeavePage() {
   );
 
   const durationCalc = useMemo(
-    () => computeLeaveDuration(startDate, durationType === 'full_day' ? endDate : startDate, durationType, studentOwnMatch),
-    [startDate, endDate, durationType, studentOwnMatch]
+    () =>
+      computeLeaveDuration(
+        startDate,
+        durationType === 'full_day' ? endDate : startDate,
+        durationType,
+        studentOwnMatch,
+        specialDays
+      ),
+    [startDate, endDate, durationType, studentOwnMatch, specialDays]
   );
 
   // KPI metrics (excluding cancelled from totals)
@@ -874,6 +883,7 @@ export function LeavePage() {
                 match: activeCalMatch,
                 attendanceList: calStudentAttendance,
                 leaveList: calStudentLeaves,
+                specialDays,
                 roundStart: activeRound?.startDate,
                 roundEnd: activeRound?.endDate,
               });
@@ -882,7 +892,7 @@ export function LeavePage() {
                   key={iso}
                   type="button"
                   onClick={() => setSelectedDay({ isoDate: iso, info })}
-                  className={`h-14 sm:h-16 rounded-lg border p-1 sm:p-1.5 text-left flex flex-col justify-between transition-all hover:shadow-sm cursor-pointer ${info.cellClass} ${
+                  className={`min-h-[60px] sm:min-h-[68px] rounded-lg border p-1 sm:p-1.5 text-left flex flex-col justify-between transition-all hover:shadow-sm cursor-pointer ${info.cellClass} ${
                     isToday ? 'ring-2 ring-[#2563EB] ring-offset-1' : ''
                   }`}
                 >
@@ -894,11 +904,18 @@ export function LeavePage() {
                       <AlertTriangle size={11} className="text-[#DC2626]" />
                     )}
                   </div>
-                  {info.label && (
-                    <span className={`text-[9px] sm:text-[10px] font-semibold leading-tight truncate w-full ${info.textClass}`}>
-                      {info.label}
-                    </span>
-                  )}
+                  <div className="space-y-0.5 w-full">
+                    {info.label && (
+                      <span className={`block text-[9px] sm:text-[10px] font-semibold leading-tight truncate w-full ${info.textClass}`}>
+                        {info.label}
+                      </span>
+                    )}
+                    {info.badges.length > 1 && (
+                      <span className="block text-[8px] sm:text-[9px] text-[#475569] truncate">
+                        {info.badges.slice(0, 2).join(' • ')}
+                      </span>
+                    )}
+                  </div>
                 </button>
               );
             })}
@@ -1333,23 +1350,69 @@ export function LeavePage() {
               </div>
             </div>
 
-            {selectedDay.info.att && (
-              <div className="rounded-xl border border-[#E6EAF2] bg-[#F8FAFC] p-3.5 space-y-1.5">
-                <div className="font-semibold text-[#172033]">ข้อมูลลงเวลาฝึกงาน</div>
-                <div className="flex justify-between text-[#475569]">
-                  <span>เข้างาน:</span>
-                  <span className="font-medium text-[#172033]">{formatThaiTime(selectedDay.info.att.checkInAt)}</span>
+            {selectedDay.info.att && (() => {
+              const bd = computeAttendanceBreakdownLocal(selectedDay.info.att);
+              const modeLabel = WORK_MODE_MAP[selectedDay.info.att.workMode ?? (selectedDay.info.att.isOffsite ? 'offsite' : 'onsite')]?.label ?? 'ในสถานที่';
+              return (
+                <div className="rounded-xl border border-[#E6EAF2] bg-[#F8FAFC] p-3.5 space-y-1.5">
+                  <div className="font-semibold text-[#172033]">ข้อมูลลงเวลาฝึกงาน</div>
+                  <div className="flex justify-between text-[#475569]">
+                    <span>รูปแบบการปฏิบัติงาน:</span>
+                    <span className="font-medium text-[#172033] text-right">{modeLabel}</span>
+                  </div>
+                  {(selectedDay.info.att.locationName || selectedDay.info.att.province) && (
+                    <div className="flex justify-between text-[#475569]">
+                      <span>สถานที่:</span>
+                      <span className="font-medium text-[#172033] text-right">
+                        {selectedDay.info.att.locationName} {selectedDay.info.att.province ? `(${selectedDay.info.att.province})` : ''}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-[#475569]">
+                    <span>เวลาเข้า–ออกจริง:</span>
+                    <span className="font-medium text-[#172033]">
+                      {formatThaiTime(selectedDay.info.att.checkInAt)} – {formatThaiTime(selectedDay.info.att.checkOutAt)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[#475569]">
+                    <span>เวลาปฏิบัติงานจริง / หักพัก:</span>
+                    <span className="font-medium text-[#172033]">
+                      {formatMinutesThai(bd.actualMinutes)} / พัก {bd.breakAppliedMinutes} นาที
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[#475569]">
+                    <span>ชั่วโมงสุทธิ (รับรอง / รออนุมัติ):</span>
+                    <span className="font-semibold text-[#2563EB]">
+                      {formatMinutesThai(bd.approvedMinutes)} / {formatMinutesThai(bd.pendingMinutes)}
+                    </span>
+                  </div>
+                  {selectedDay.info.att.mentorNote && (
+                    <div className="text-[#475569] pt-1 border-t border-[#E6EAF2]">
+                      <strong>ข้อความพี่เลี้ยง:</strong> {selectedDay.info.att.mentorNote}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-3 pt-1.5">
+                    <Link
+                      to={`/attendance?recordId=${selectedDay.info.att.id}`}
+                      onClick={() => setSelectedDay(null)}
+                      className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
+                    >
+                      ดูรายละเอียด / ส่งคำขอแก้ไข <ExternalLink size={12} />
+                    </Link>
+                    {selectedDay.info.att.checkInLat && selectedDay.info.att.checkInLng && (
+                      <a
+                        href={`https://www.google.com/maps?q=${selectedDay.info.att.checkInLat},${selectedDay.info.att.checkInLng}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[#DB2777] font-semibold hover:underline"
+                      >
+                        เปิด Google Maps <ExternalLink size={12} />
+                      </a>
+                    )}
+                  </div>
                 </div>
-                <div className="flex justify-between text-[#475569]">
-                  <span>ออกงาน:</span>
-                  <span className="font-medium text-[#172033]">{formatThaiTime(selectedDay.info.att.checkOutAt)}</span>
-                </div>
-                <div className="flex justify-between text-[#475569]">
-                  <span>ชั่วโมงสุทธิ:</span>
-                  <span className="font-semibold text-[#2563EB]">{selectedDay.info.att.netHours} ชม.</span>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {selectedDay.info.leave && (
               <div className="rounded-xl border border-[#FBCFE8] bg-[#FDF2F8] p-3.5 space-y-2">

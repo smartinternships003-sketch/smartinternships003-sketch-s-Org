@@ -129,6 +129,9 @@ export interface MentorMatch {
   workStartTime: string;
   workEndTime: string;
   breakMinutes: number;
+  breakStartTime?: string;
+  breakEndTime?: string;
+  lateGraceMinutes?: number;
   holidayDays: number[]; // 0 = อาทิตย์ .. 6 = เสาร์
   isScheduleConfigured: boolean;
   startedAt: string;
@@ -175,6 +178,78 @@ export interface MatchHistoryItem {
   createdAt: string;
 }
 
+export type WorkMode =
+  | 'onsite'
+  | 'offsite'
+  | 'upcountry'
+  | 'wfh'
+  | 'other_branch'
+  | 'training'
+  | 'assigned_task'
+  | 'other';
+
+export interface CompanySpecialDay {
+  id: string;
+  companyBranchId: string;
+  mentorMatchId?: string;
+  dayDate: string;
+  dayType: 'holiday' | 'working';
+  title: string;
+  note?: string;
+  createdBy?: string;
+  createdAt: string;
+}
+
+export interface OffsiteMission {
+  id: string;
+  mentorId: string;
+  companyBranchId: string;
+  roundId: string;
+  title: string;
+  description: string;
+  startDate: string;
+  endDate: string;
+  workStartTime: string;
+  workEndTime: string;
+  breakMinutes: number;
+  breakStartTime: string;
+  breakEndTime: string;
+  locationName: string;
+  province: string;
+  latitude: number | null;
+  longitude: number | null;
+  geofenceRadiusM: number;
+  responsiblePerson: string;
+  docPath?: string;
+  docName?: string;
+  docMime?: string;
+  status: 'active' | 'completed' | 'cancelled';
+  studentIds: string[];
+  createdAt: string;
+}
+
+export interface AttendanceMessage {
+  id: string;
+  attendanceId: string;
+  senderId: string;
+  senderRole: string;
+  body: string;
+  attachmentPath?: string;
+  attachmentName?: string;
+  attachmentMime?: string;
+  createdAt: string;
+}
+
+export interface AttendanceHistoryItem {
+  id: string;
+  attendanceId: string;
+  actorId?: string;
+  eventType: string;
+  note?: string;
+  meta?: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface AttendanceRecord {
   id: string;
   studentId: string;
@@ -195,16 +270,57 @@ export interface AttendanceRecord {
   companyLng?: number;
   allowedRadiusM?: number;
   distanceM?: number;
+  checkoutDistanceM?: number;
   isWithinGeofence?: boolean;
   locationWarning?: string;
   isOffsite: boolean;
   offsiteReason?: string;
+  workMode?: WorkMode;
+  workModeDetail?: string;
+  locationName?: string;
+  province?: string;
+  taskDetail?: string;
+  gpsUnavailable?: boolean;
+  gpsUnavailableReason?: string;
   proofPath?: string;
+  proofName?: string;
+  proofMime?: string;
+  isCheckoutOffsite?: boolean;
+  checkoutWorkMode?: WorkMode;
+  checkoutWorkModeDetail?: string;
+  checkoutLocationName?: string;
+  checkoutProvince?: string;
+  checkoutTaskDetail?: string;
+  checkoutOffsiteReason?: string;
+  checkoutProofPath?: string;
+  checkoutProofName?: string;
+  checkoutProofMime?: string;
+  checkoutGpsUnavailable?: boolean;
+  checkoutGpsUnavailableReason?: string;
+  checkoutApprovalStatus?: 'approved' | 'pending' | 'rejected' | 'revision_requested';
+  offsiteMissionId?: string;
   breakMinutes: number;
+  breakMinutesApplied?: number;
+  actualMinutes?: number;
+  netMinutes?: number;
+  scheduledMinutes?: number;
+  approvedMinutes?: number;
+  pendingMinutes?: number;
+  overtimeMinutes?: number;
+  isOutsideSchedule?: boolean;
+  scheduledStartTime?: string;
+  scheduledEndTime?: string;
+  breakStartTime?: string;
+  breakEndTime?: string;
   netHours: number;
   status: 'present' | 'late' | 'offsite_pending' | 'correction_pending' | 'absent' | 'holiday' | 'leave';
-  approvalStatus?: 'approved' | 'pending' | 'rejected';
+  approvalStatus?: 'approved' | 'pending' | 'rejected' | 'revision_requested';
   mentorNote?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  teacherAcknowledged?: boolean;
+  teacherAcknowledgedAt?: string;
+  teacherComment?: string;
 }
 
 export interface AttendanceCorrection {

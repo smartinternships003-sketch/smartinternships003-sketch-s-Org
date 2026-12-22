@@ -88,8 +88,11 @@ export function MatchingPage() {
   const [scheduleModalId, setScheduleModalId] = useState<string | null>(null);
   const [shiftType, setShiftType] = useState<ShiftType>('normal');
   const [workStart, setWorkStart] = useState('08:30');
-  const [workEnd, setWorkEnd] = useState('17:30');
+  const [workEnd, setWorkEnd] = useState('16:30');
   const [breakMinutes, setBreakMinutes] = useState(60);
+  const [breakStart, setBreakStart] = useState('12:00');
+  const [breakEnd, setBreakEnd] = useState('13:00');
+  const [lateGrace, setLateGrace] = useState(15);
   const [holidays, setHolidays] = useState<number[]>([0, 6]);
 
   // Keep active tab valid for the current role
@@ -236,10 +239,13 @@ export function MatchingPage() {
     const m = mentorMatches.find((x) => x.id === matchId);
     if (!m || m.mentorId !== currentUser.id) return;
     setShiftType(m.shiftType);
-    setWorkStart(m.workStartTime);
-    setWorkEnd(m.workEndTime);
-    setBreakMinutes(m.breakMinutes);
-    setHolidays(m.holidayDays);
+    setWorkStart(m.workStartTime || '08:30');
+    setWorkEnd(m.workEndTime || '16:30');
+    setBreakMinutes(m.breakMinutes ?? 60);
+    setBreakStart(m.breakStartTime || '12:00');
+    setBreakEnd(m.breakEndTime || '13:00');
+    setLateGrace(m.lateGraceMinutes ?? 15);
+    setHolidays(Array.isArray(m.holidayDays) && m.holidayDays.length > 0 ? m.holidayDays : [0, 6]);
     setScheduleModalId(matchId);
   };
 
@@ -253,7 +259,10 @@ export function MatchingPage() {
         workStartTime: workStart,
         workEndTime: workEnd,
         breakMinutes,
+        breakStartTime: breakStart,
+        breakEndTime: breakEnd,
         holidayDays: holidays,
+        lateGraceMinutes: lateGrace,
       });
       setScheduleModalId(null);
     } finally {
@@ -1328,35 +1337,97 @@ export function MatchingPage() {
               />
             </div>
           </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">เวลาพัก (นาที)</label>
+              <input
+                type="number"
+                min={0}
+                max={180}
+                value={breakMinutes}
+                onChange={(e) => setBreakMinutes(Number(e.target.value))}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">เริ่มพัก</label>
+              <input
+                type="time"
+                value={breakStart}
+                onChange={(e) => setBreakStart(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">สิ้นสุดพัก</label>
+              <input
+                type="time"
+                value={breakEnd}
+                onChange={(e) => setBreakEnd(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
+              />
+            </div>
+          </div>
           <div>
-            <label className="block text-xs font-medium text-[#172033] mb-1">เวลาพัก (นาที)</label>
+            <label className="block text-xs font-medium text-[#172033] mb-1">ผ่อนผันการมาสาย (นาที)</label>
             <input
               type="number"
               min={0}
-              max={180}
-              value={breakMinutes}
-              onChange={(e) => setBreakMinutes(Number(e.target.value))}
+              max={120}
+              value={lateGrace}
+              onChange={(e) => setLateGrace(Number(e.target.value))}
               className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums"
             />
           </div>
-          <div>
-            <label className="block text-xs font-medium text-[#172033] mb-2">วันหยุดประจำสัปดาห์ (เลือกได้หลายวัน)</label>
-            <div className="flex flex-wrap gap-2">
-              {DAY_LABELS_TH.map((label, idx) => (
-                <button
-                  key={label}
-                  type="button"
-                  onClick={() => toggleHoliday(idx)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
-                    holidays.includes(idx)
-                      ? 'bg-[#FDF2F8] border-[#F472B6] text-[#BE185D]'
-                      : 'bg-white border-[#E6EAF2] text-[#5B677D]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-[#172033]">
+                กำหนดวันทำงาน / วันหยุดประจำสัปดาห์ (กดเพื่อสลับ)
+              </label>
+              <button
+                type="button"
+                onClick={() => setHolidays([0, 6])}
+                className="text-[11px] font-semibold text-[#2563EB] hover:underline cursor-pointer"
+              >
+                ค่าเริ่มต้น จ–ศ (หยุด ส–อา)
+              </button>
             </div>
+            <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+              {[1, 2, 3, 4, 5, 6, 0].map((dayIdx) => {
+                const isHoliday = holidays.includes(dayIdx);
+                return (
+                  <button
+                    key={dayIdx}
+                    type="button"
+                    onClick={() => toggleHoliday(dayIdx)}
+                    className={`px-2 py-2 rounded-lg text-[11px] font-semibold border cursor-pointer text-center transition-colors ${
+                      isHoliday
+                        ? 'bg-[#E2E8F0] border-[#94A3B8] text-[#475569]'
+                        : 'bg-[#DCFCE7] border-[#4ADE80] text-[#15803D]'
+                    }`}
+                  >
+                    <div>{DAY_LABELS_TH[dayIdx]}</div>
+                    <div className="text-[10px] font-normal mt-0.5">{isHoliday ? 'วันหยุด' : 'ทำงาน'}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-[#5B677D]">
+              วันทำงาน:{' '}
+              <strong className="text-[#15803D]">
+                {[1, 2, 3, 4, 5, 6, 0]
+                  .filter((d) => !holidays.includes(d))
+                  .map((d) => DAY_LABELS_TH[d])
+                  .join(', ') || 'ไม่มี'}
+              </strong>{' '}
+              · วันหยุด:{' '}
+              <strong className="text-[#475569]">
+                {[1, 2, 3, 4, 5, 6, 0]
+                  .filter((d) => holidays.includes(d))
+                  .map((d) => DAY_LABELS_TH[d])
+                  .join(', ') || 'ไม่มี'}
+              </strong>
+            </p>
           </div>
           <button
             type="submit"

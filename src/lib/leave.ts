@@ -1,4 +1,5 @@
-import type { AttendanceRecord, LeaveRequest, LeaveType, MentorMatch } from '../types';
+import type { AttendanceRecord, CompanySpecialDay, LeaveRequest, LeaveType, MentorMatch } from '../types';
+import { computeAttendanceBreakdownLocal, formatMinutesThai, resolveDayScheduleType } from './attendance';
 
 export const BANGKOK_TZ = 'Asia/Bangkok';
 
@@ -73,10 +74,10 @@ export const LEAVE_STATUS_META: Record<
 };
 
 export function getScheduledDailyHours(match?: MentorMatch): number {
-  if (!match?.workStartTime || !match?.workEndTime) return 8;
+  if (!match?.workStartTime || !match?.workEndTime) return 7;
   const [sh, sm] = match.workStartTime.split(':').map(Number);
   const [eh, em] = match.workEndTime.split(':').map(Number);
-  if ([sh, sm, eh, em].some((n) => Number.isNaN(n))) return 8;
+  if ([sh, sm, eh, em].some((n) => Number.isNaN(n))) return 7;
   let totalMin = eh * 60 + em - (sh * 60 + sm);
   if (totalMin <= 0) totalMin += 1440; // overnight shift
   const netMin = Math.max(60, totalMin - (match.breakMinutes ?? 60));
@@ -87,7 +88,8 @@ export function computeLeaveDuration(
   startDate: string,
   endDate: string,
   durationType: LeaveRequest['durationType'],
-  match?: MentorMatch
+  match?: MentorMatch,
+  specialDays: CompanySpecialDay[] = []
 ): { days: number; hours: number; valid: boolean; error?: string } {
   if (!startDate) return { days: 0, hours: 0, valid: false, error: 'กรุณาเลือกวันที่เริ่มลา' };
   const effectiveEnd = durationType === 'full_day' ? endDate : startDate;
@@ -105,7 +107,6 @@ export function computeLeaveDuration(
     };
   }
 
-  const holidays = match?.holidayDays ?? [0, 6];
   const [sy, sm, sd] = startDate.split('-').map(Number);
   const [ey, em, ed] = effectiveEnd.split('-').map(Number);
   const cursor = new Date(sy, sm - 1, sd, 12, 0, 0);
@@ -114,7 +115,9 @@ export function computeLeaveDuration(
   let workingDays = 0;
   let guard = 0;
   while (cursor <= end && guard < 366) {
-    if (!holidays.includes(cursor.getDay())) {
+    const iso = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}-${String(cursor.getDate()).padStart(2, '0')}`;
+    const sched = resolveDayScheduleType(iso, match, specialDays);
+    if (sched.isWorkingDay) {
       workingDays += 1;
     }
     cursor.setDate(cursor.getDate() + 1);
@@ -122,8 +125,10 @@ export function computeLeaveDuration(
   }
 
   if (workingDays === 0) {
-    // Allow leave on a weekend/holiday date only if the user explicitly picks it; count as 1 day fallback with warning handled by UI
-    const calendarDays = Math.max(1, Math.round((end.getTime() - new Date(sy, sm - 1, sd, 12, 0, 0).getTime()) / 86400000) + 1);
+    const calendarDays = Math.max(
+      1,
+      Math.round((end.getTime() - new Date(sy, sm - 1, sd, 12, 0, 0).getTime()) / 86400000) + 1
+    );
     return {
       days: calendarDays,
       hours: Math.round(calendarDays * dailyHours * 100) / 100,
@@ -142,46 +147,65 @@ export type CalendarDayStatus =
   | 'completed'
   | 'working'
   | 'late'
-  | 'half_leave'
+  | 'incomplete'
+  | 'offsite'
+  | 'pending_attendance'
   | 'sick_leave'
   | 'personal_leave'
   | 'absent'
   | 'holiday'
-  | 'pending_leave'
-  | 'future_or_empty';
+  | 'future_workday'
+  | 'out_of_round';
 
 export interface CalendarDayInfo {
   status: CalendarDayStatus;
   label: string;
+  badges: string[];
   cellClass: string;
   textClass: string;
   att?: AttendanceRecord;
   leave?: LeaveRequest;
+  specialDay?: CompanySpecialDay;
+  isHoliday: boolean;
 }
 
 export const CALENDAR_LEGEND: Array<{ key: CalendarDayStatus; label: string; swatchClass: string }> = [
-  { key: 'completed', label: 'เข้าฝึกงานครบ', swatchClass: 'bg-[#DCFCE7] border-[#4ADE80]' },
+  { key: 'completed', label: 'ฝึกงานครบตามชั่วโมง', swatchClass: 'bg-[#DCFCE7] border-[#4ADE80]' },
   { key: 'working', label: 'กำลังฝึกงาน', swatchClass: 'bg-[#DBEAFE] border-[#60A5FA]' },
   { key: 'late', label: 'มาสาย', swatchClass: 'bg-[#FEF9C3] border-[#FACC15]' },
-  { key: 'half_leave', label: 'ลาครึ่งวัน', swatchClass: 'bg-[#FFEDD5] border-[#FB923C]' },
+  { key: 'incomplete', label: 'ชั่วโมงไม่ครบ', swatchClass: 'bg-[#FFEDD5] border-[#FB923C]' },
+  { key: 'offsite', label: 'นอกสถานที่', swatchClass: 'bg-[#E0E7FF] border-[#818CF8]' },
+  { key: 'pending_attendance', label: 'รออนุมัติลงเวลา', swatchClass: 'bg-[#FEFCE8] border-[#FDE047]' },
   { key: 'sick_leave', label: 'ลาป่วย', swatchClass: 'bg-[#FCE7F3] border-[#F472B6]' },
   { key: 'personal_leave', label: 'ลากิจ / อื่น ๆ', swatchClass: 'bg-[#F3E8FF] border-[#C084FC]' },
   { key: 'absent', label: 'ขาดฝึกงาน', swatchClass: 'bg-[#FEE2E2] border-[#F87171]' },
-  { key: 'holiday', label: 'วันหยุด', swatchClass: 'bg-[#F1F5F9] border-[#CBD5E1]' },
-  { key: 'pending_leave', label: 'ใบลารออนุมัติ', swatchClass: 'bg-[#FFFBEB] border-[#FDE68A]' },
+  { key: 'holiday', label: 'วันหยุดจริง', swatchClass: 'bg-[#E2E8F0] border-[#94A3B8]' },
+  { key: 'future_workday', label: 'วันทำงานในอนาคต', swatchClass: 'bg-white border-[#CBD5E1]' },
+  { key: 'out_of_round', label: 'นอกช่วงฝึกงาน', swatchClass: 'bg-[#F8FAFC] border-[#E2E8F0]' },
 ];
 
 export function resolveCalendarDayInfo(params: {
   isoDate: string;
   todayIso: string;
-  dayOfWeek: number;
+  dayOfWeek?: number;
   match?: MentorMatch;
   attendanceList: AttendanceRecord[];
   leaveList: LeaveRequest[];
+  specialDays?: CompanySpecialDay[];
   roundStart?: string;
   roundEnd?: string;
 }): CalendarDayInfo {
-  const { isoDate, todayIso, dayOfWeek, match, attendanceList, leaveList, roundStart, roundEnd } = params;
+  const {
+    isoDate,
+    todayIso,
+    match,
+    attendanceList,
+    leaveList,
+    specialDays = [],
+    roundStart,
+    roundEnd,
+  } = params;
+
   const att = attendanceList.find((a) => a.workDate === isoDate);
   const matchingLeaves = leaveList.filter(
     (l) => !l.isCancelled && l.mentorStatus !== 'rejected' && l.startDate <= isoDate && l.endDate >= isoDate
@@ -190,137 +214,262 @@ export function resolveCalendarDayInfo(params: {
   const pendingLeave = matchingLeaves.find(
     (l) => l.mentorStatus === 'submitted' || l.mentorStatus === 'revision_requested'
   );
-  const holidays = match?.holidayDays ?? [0, 6];
-  const isHoliday = holidays.includes(dayOfWeek);
 
-  // 1. Approved leave takes precedence over absent
+  const sched = resolveDayScheduleType(isoDate, match, specialDays);
+  const badges: string[] = [];
+
+  // Out of internship round / before match start
+  const effectiveStart = roundStart || match?.startedAt?.slice(0, 10) || '';
+  const isOutOfRound = Boolean(
+    (roundStart && isoDate < roundStart) ||
+      (roundEnd && isoDate > roundEnd) ||
+      (!att && !approvedLeave && !pendingLeave && !match)
+  );
+
+  // Build secondary tags for multi-status days (e.g., late + offsite, half-day leave + working)
+  if (approvedLeave) {
+    badges.push(
+      approvedLeave.durationType !== 'full_day'
+        ? approvedLeave.durationType === 'half_day_morning'
+          ? 'ลาครึ่งเช้า'
+          : 'ลาครึ่งบ่าย'
+        : approvedLeave.leaveType === 'sick'
+        ? 'ลาป่วย'
+        : approvedLeave.leaveType === 'other'
+        ? 'ลาอื่น ๆ'
+        : 'ลากิจ'
+    );
+  } else if (pendingLeave) {
+    badges.push('รออนุมัติลา');
+  }
+  if (att?.isOffsite || att?.isCheckoutOffsite) badges.push('นอกสถานที่');
+  if (att?.status === 'late') badges.push('มาสาย');
+
+  // 1. Attendance record takes priority when student actually clocked in
+  if (att) {
+    const bd = computeAttendanceBreakdownLocal(att);
+    const isPendingApproval =
+      att.approvalStatus === 'pending' ||
+      att.approvalStatus === 'revision_requested' ||
+      att.checkoutApprovalStatus === 'pending' ||
+      att.checkoutApprovalStatus === 'revision_requested';
+    const isRejected =
+      att.approvalStatus === 'rejected' || att.checkoutApprovalStatus === 'rejected';
+
+    if (isRejected) {
+      return {
+        status: 'absent',
+        label: 'ไม่อนุมัติลงเวลา',
+        badges,
+        cellClass: 'bg-[#FEE2E2] border-[#F87171]',
+        textClass: 'text-[#B91C1C]',
+        att,
+        leave: approvedLeave ?? pendingLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+
+    if (isPendingApproval) {
+      return {
+        status: 'pending_attendance',
+        label: att.checkOutAt ? `รออนุมัติ (${formatMinutesThai(bd.netMinutes)})` : 'รออนุมัติเข้างาน',
+        badges,
+        cellClass: 'bg-[#FEFCE8] border-[#FDE047]',
+        textClass: 'text-[#A16207]',
+        att,
+        leave: approvedLeave ?? pendingLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+
+    if (att.checkInAt && !att.checkOutAt) {
+      return {
+        status: isoDate === todayIso ? 'working' : 'incomplete',
+        label: isoDate === todayIso ? 'กำลังฝึกงาน' : 'ลืมลงเวลาออก',
+        badges,
+        cellClass: isoDate === todayIso ? 'bg-[#DBEAFE] border-[#60A5FA]' : 'bg-[#FFEDD5] border-[#FB923C]',
+        textClass: isoDate === todayIso ? 'text-[#1D4ED8]' : 'text-[#C2410C]',
+        att,
+        leave: approvedLeave ?? pendingLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+
+    // Completed checkout: NEVER mark 0 min or incomplete hours as "completed"!
+    const requiredMin =
+      approvedLeave && approvedLeave.durationType !== 'full_day'
+        ? Math.round(bd.scheduledMinutes / 2)
+        : bd.scheduledMinutes;
+
+    if (bd.netMinutes <= 0 || bd.netMinutes < requiredMin) {
+      return {
+        status: att.isOffsite ? 'offsite' : att.status === 'late' ? 'late' : 'incomplete',
+        label: `ไม่ครบ ${formatMinutesThai(bd.netMinutes)}`,
+        badges,
+        cellClass: att.isOffsite ? 'bg-[#E0E7FF] border-[#818CF8]' : 'bg-[#FFEDD5] border-[#FB923C]',
+        textClass: att.isOffsite ? 'text-[#3730A3]' : 'text-[#C2410C]',
+        att,
+        leave: approvedLeave ?? pendingLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+
+    if (att.status === 'late') {
+      return {
+        status: 'late',
+        label: `สาย • ${formatMinutesThai(bd.netMinutes)}`,
+        badges,
+        cellClass: 'bg-[#FEF9C3] border-[#FACC15]',
+        textClass: 'text-[#A16207]',
+        att,
+        leave: approvedLeave ?? pendingLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+
+    if (att.isOffsite) {
+      return {
+        status: 'offsite',
+        label: `นอกที่ • ${formatMinutesThai(bd.netMinutes)}`,
+        badges,
+        cellClass: 'bg-[#E0E7FF] border-[#818CF8]',
+        textClass: 'text-[#3730A3]',
+        att,
+        leave: approvedLeave ?? pendingLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+
+    return {
+      status: 'completed',
+      label: formatMinutesThai(bd.netMinutes),
+      badges,
+      cellClass: 'bg-[#DCFCE7] border-[#4ADE80]',
+      textClass: 'text-[#15803D]',
+      att,
+      leave: approvedLeave ?? pendingLeave,
+      specialDay: sched.specialDay,
+      isHoliday: sched.isHoliday,
+    };
+  }
+
+  // 2. Approved leave (no attendance record)
   if (approvedLeave) {
     if (approvedLeave.durationType !== 'full_day') {
       return {
-        status: 'half_leave',
+        status: 'incomplete',
         label: approvedLeave.durationType === 'half_day_morning' ? 'ลาครึ่งเช้า' : 'ลาครึ่งบ่าย',
+        badges,
         cellClass: 'bg-[#FFEDD5] border-[#FB923C]',
         textClass: 'text-[#C2410C]',
-        att,
         leave: approvedLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
       };
     }
     if (approvedLeave.leaveType === 'sick') {
       return {
         status: 'sick_leave',
         label: 'ลาป่วย',
+        badges,
         cellClass: 'bg-[#FCE7F3] border-[#F472B6]',
         textClass: 'text-[#9D174D]',
-        att,
         leave: approvedLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
       };
     }
     return {
       status: 'personal_leave',
       label: approvedLeave.leaveType === 'other' ? 'ลาอื่น ๆ' : 'ลากิจ',
+      badges,
       cellClass: 'bg-[#F3E8FF] border-[#C084FC]',
       textClass: 'text-[#6B21A8]',
-      att,
       leave: approvedLeave,
-    };
-  }
-
-  // 2. Actual attendance records
-  if (att) {
-    if (att.status === 'late') {
-      return {
-        status: 'late',
-        label: `สาย ${att.netHours > 0 ? `(${att.netHours} ชม.)` : ''}`.trim(),
-        cellClass: 'bg-[#FEF9C3] border-[#FACC15]',
-        textClass: 'text-[#A16207]',
-        att,
-        leave: pendingLeave,
-      };
-    }
-    if (att.status === 'absent') {
-      return {
-        status: 'absent',
-        label: 'ขาดฝึกงาน',
-        cellClass: 'bg-[#FEE2E2] border-[#F87171]',
-        textClass: 'text-[#B91C1C]',
-        att,
-        leave: pendingLeave,
-      };
-    }
-    if (att.checkInAt && !att.checkOutAt && isoDate === todayIso) {
-      return {
-        status: 'working',
-        label: 'กำลังฝึกงาน',
-        cellClass: 'bg-[#DBEAFE] border-[#60A5FA]',
-        textClass: 'text-[#1D4ED8]',
-        att,
-        leave: pendingLeave,
-      };
-    }
-    if (att.checkOutAt || att.netHours > 0) {
-      return {
-        status: 'completed',
-        label: `${att.netHours} ชม.`,
-        cellClass: 'bg-[#DCFCE7] border-[#4ADE80]',
-        textClass: 'text-[#15803D]',
-        att,
-        leave: pendingLeave,
-      };
-    }
-    return {
-      status: 'working',
-      label: 'กำลังฝึกงาน',
-      cellClass: 'bg-[#DBEAFE] border-[#60A5FA]',
-      textClass: 'text-[#1D4ED8]',
-      att,
-      leave: pendingLeave,
+      specialDay: sched.specialDay,
+      isHoliday: sched.isHoliday,
     };
   }
 
   // 3. Pending leave
   if (pendingLeave) {
     return {
-      status: 'pending_leave',
-      label: pendingLeave.mentorStatus === 'revision_requested' ? 'รอข้อมูลเพิ่ม' : 'ลารออนุมัติ',
-      cellClass: 'bg-[#FFFBEB] border-[#FDE68A]',
-      textClass: 'text-[#B45309]',
+      status: 'pending_attendance',
+      label: pendingLeave.mentorStatus === 'revision_requested' ? 'รอข้อมูลใบลา' : 'ลารออนุมัติ',
+      badges,
+      cellClass: 'bg-[#FEFCE8] border-[#FDE047]',
+      textClass: 'text-[#A16207]',
       leave: pendingLeave,
+      specialDay: sched.specialDay,
+      isHoliday: sched.isHoliday,
     };
   }
 
-  // 4. Holiday
-  if (isHoliday) {
+  // 4. Actual holiday (from JS Date.getDay() 0=Sun..6=Sat + special holiday overrides)
+  if (sched.isHoliday) {
     return {
       status: 'holiday',
-      label: 'วันหยุด',
-      cellClass: 'bg-[#F1F5F9] border-[#CBD5E1]',
-      textClass: 'text-[#64748B]',
+      label: sched.specialDay?.title || 'วันหยุด',
+      badges: [],
+      cellClass: 'bg-[#E2E8F0] border-[#94A3B8]',
+      textClass: 'text-[#475569]',
+      specialDay: sched.specialDay,
+      isHoliday: true,
     };
   }
 
-  // 5. Never mark future dates or days outside an active round as absent!
-  if (isoDate >= todayIso || !match) {
+  // 5. Out of internship range
+  if (isOutOfRound) {
     return {
-      status: 'future_or_empty',
+      status: 'out_of_round',
       label: '',
-      cellClass: 'bg-white border-[#E6EAF2]',
+      badges: [],
+      cellClass: 'bg-[#F8FAFC] border-[#E2E8F0]',
       textClass: 'text-[#94A3B8]',
+      specialDay: sched.specialDay,
+      isHoliday: false,
     };
   }
-  const effectiveStart = match.startedAt?.slice(0, 10) || roundStart || '';
-  if ((effectiveStart && isoDate < effectiveStart) || (roundStart && isoDate < roundStart) || (roundEnd && isoDate > roundEnd)) {
+
+  // 6. Future or today working day (NEVER mark as holiday or absent!)
+  if (isoDate >= todayIso) {
     return {
-      status: 'future_or_empty',
+      status: 'future_workday',
+      label: isoDate === todayIso ? 'วันนี้' : sched.specialDay?.title || '',
+      badges: [],
+      cellClass: 'bg-white border-[#CBD5E1]',
+      textClass: isoDate === todayIso ? 'text-[#2563EB]' : 'text-[#64748B]',
+      specialDay: sched.specialDay,
+      isHoliday: false,
+    };
+  }
+
+  // 7. Past working day inside round without attendance or leave (only after match start)
+  if (effectiveStart && isoDate < effectiveStart) {
+    return {
+      status: 'out_of_round',
       label: '',
-      cellClass: 'bg-white border-[#E6EAF2]',
+      badges: [],
+      cellClass: 'bg-[#F8FAFC] border-[#E2E8F0]',
       textClass: 'text-[#94A3B8]',
+      specialDay: sched.specialDay,
+      isHoliday: false,
     };
   }
 
   return {
     status: 'absent',
     label: 'ขาดฝึกงาน',
+    badges: [],
     cellClass: 'bg-[#FEE2E2] border-[#F87171]',
     textClass: 'text-[#B91C1C]',
+    specialDay: sched.specialDay,
+    isHoliday: false,
   };
 }

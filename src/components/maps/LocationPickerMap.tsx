@@ -77,6 +77,9 @@ interface DualMapProps {
   mode: 'dual';
   companyCoords: LatLngValue | null;
   studentCoords: LatLngValue | null;
+  missionCoords?: LatLngValue | null;
+  missionRadiusM?: number;
+  missionLabel?: string;
   studentAccuracyM?: number | null;
   radiusM: number;
   companyLabel?: string;
@@ -222,6 +225,24 @@ export function LocationPickerMap(props: LocationPickerMapProps) {
         }).addTo(group);
       }
 
+      const hasMission = isValidCoord(props.missionCoords?.lat, props.missionCoords?.lng);
+      if (hasMission) {
+        const m = props.missionCoords!;
+        boundsPoints.push([m.lat, m.lng]);
+        L.circle([m.lat, m.lng], {
+          radius: Math.max(30, props.missionRadiusM || 200),
+          color: '#7C3AED',
+          fillColor: '#A78BFA',
+          fillOpacity: 0.16,
+          weight: 2,
+          dashArray: '5 4',
+        }).addTo(group);
+        L.marker([m.lat, m.lng], {
+          icon: createPinIcon('#7C3AED', props.missionLabel || 'ภารกิจนอกสถานที่'),
+          interactive: false,
+        }).addTo(group);
+      }
+
       if (hasCompany && hasStudent) {
         L.polyline(
           [
@@ -230,9 +251,17 @@ export function LocationPickerMap(props: LocationPickerMapProps) {
           ],
           { color: '#64748B', weight: 2, dashArray: '6 6' }
         ).addTo(group);
+      } else if (hasMission && hasStudent) {
+        L.polyline(
+          [
+            [props.missionCoords!.lat, props.missionCoords!.lng],
+            [props.studentCoords!.lat, props.studentCoords!.lng],
+          ],
+          { color: '#7C3AED', weight: 2, dashArray: '6 6' }
+        ).addTo(group);
       }
 
-      if (boundsPoints.length === 2) {
+      if (boundsPoints.length >= 2) {
         map.fitBounds(L.latLngBounds(boundsPoints), { padding: [55, 55], maxZoom: 18 });
       } else if (boundsPoints.length === 1) {
         map.setView(boundsPoints[0], 16);

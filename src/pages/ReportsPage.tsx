@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import { FileSpreadsheet, FileText, Printer, CheckSquare, Square, Upload } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { computeAttendanceBreakdownLocal, formatMinutesThai } from '../lib/attendance';
 import {
   COLLEGE_NAME_EN,
   COLLEGE_NAME_TH,
@@ -53,15 +54,20 @@ export function ReportsPage() {
     if (reportType === 'attendance') {
       return attendance.map((a) => {
         const st = getProfileById(a.studentId);
+        const bd = computeAttendanceBreakdownLocal(a);
         return {
           วันที่: a.workDate,
           นักศึกษา: st?.fullName ?? a.studentId,
           กลุ่มเรียน: st?.studyGroup ?? '',
           กะการทำงาน: a.shiftType,
-          เวลาพัก_นาที: a.breakMinutes,
-          ชั่วโมงสุทธิ: a.netHours,
+          เวลาพักที่หักจริง_นาที: bd.breakAppliedMinutes,
+          เวลาปฏิบัติงานจริง: formatMinutesThai(bd.actualMinutes),
+          เวลาสุทธิ: formatMinutesThai(bd.netMinutes),
+          ชั่วโมงสุทธิ: Number((bd.netMinutes / 60).toFixed(2)),
           นอกพื้นที่: a.isOffsite ? 'ใช่' : 'ไม่',
+          จังหวัด: a.province ?? '',
           สถานะ: a.status,
+          สถานะอนุมัติ: a.approvalStatus ?? 'approved',
         };
       });
     }

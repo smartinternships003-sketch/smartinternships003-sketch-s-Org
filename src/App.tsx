@@ -40,6 +40,7 @@ const MIGRATION_FILES = [
   'supabase/migrations/0011_strict_rbac_matching_and_anonymous_complaints.sql',
   'supabase/migrations/0012_fix_matching_enums_chat_and_realtime.sql',
   'supabase/migrations/0013_leave_management_upgrade.sql',
+  'supabase/migrations/0014_smart_attendance_offsite_missions_schedule.sql',
 ];
 
 class ErrorBoundary extends React.Component<

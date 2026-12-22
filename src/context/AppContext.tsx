@@ -6,12 +6,15 @@ import type {
   AdminRoleHistoryItem,
   Announcement,
   AttendanceCorrection,
+  AttendanceHistoryItem,
+  AttendanceMessage,
   AttendanceRecord,
   AuditLogItem,
   ChatMessage,
   ChatRoom,
   CompanyBranch,
   CompanyJoinRequest,
+  CompanySpecialDay,
   ConfidentialReport,
   DailyLog,
   DepartmentName,
@@ -29,6 +32,7 @@ import type {
   MatchType,
   MatchingStudentCandidate,
   MentorMatch,
+  OffsiteMission,
   SuspiciousMatchItem,
   NotificationItem,
   Profile,
@@ -44,9 +48,11 @@ import type {
   TicketStatus,
   ToastMessage,
   UserRole,
+  WorkMode,
 } from '../types';
 import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
 import { STORAGE_BUCKETS, isSupabaseConfigured, supabase } from '../lib/supabase';
+import { computeAttendanceBreakdownLocal } from '../lib/attendance';
 import { isValidUuid, nullableText, nullableUuid, requireUuid } from '../lib/uuid';
 import { uploadTicketEvidenceImages } from '../lib/tickets';
 
@@ -98,6 +104,10 @@ interface AppContextValue {
   inviteCodes: MatchInviteCode[];
   matchHistory: MatchHistoryItem[];
   attendance: AttendanceRecord[];
+  attendanceMessages: AttendanceMessage[];
+  attendanceHistory: AttendanceHistoryItem[];
+  offsiteMissions: OffsiteMission[];
+  specialDays: CompanySpecialDay[];
   corrections: AttendanceCorrection[];
   dailyLogs: DailyLog[];
   tasks: TaskItem[];
@@ -201,9 +211,50 @@ interface AppContextValue {
   respondMatchRequest: (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => Promise<{ ok: boolean; error?: string }>;
   createInviteCode: (type: MatchType, branchId?: string) => Promise<MatchInviteCode | null>;
   redeemInviteCode: (code: string) => Promise<{ ok: boolean; message: string }>;
-  configureMentorSchedule: (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => Promise<void>;
+  configureMentorSchedule: (
+    matchId: string,
+    cfg: {
+      shiftType: ShiftType;
+      workStartTime: string;
+      workEndTime: string;
+      breakMinutes: number;
+      breakStartTime?: string;
+      breakEndTime?: string;
+      holidayDays: number[];
+      lateGraceMinutes?: number;
+    }
+  ) => Promise<void>;
   searchStudentsForMatching: (query: string) => Promise<MatchingStudentCandidate[]>;
   getSuspiciousMatches: () => Promise<SuspiciousMatchItem[]>;
+
+  // Special days & Offsite Missions
+  addCompanySpecialDay: (payload: {
+    companyBranchId: string;
+    mentorMatchId?: string;
+    dayDate: string;
+    dayType: 'holiday' | 'working';
+    title: string;
+    note?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  deleteCompanySpecialDay: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  createOffsiteMission: (payload: {
+    title: string;
+    description: string;
+    studentIds: string[];
+    startDate: string;
+    endDate: string;
+    workStartTime: string;
+    workEndTime: string;
+    breakMinutes: number;
+    locationName: string;
+    province: string;
+    latitude?: number | null;
+    longitude?: number | null;
+    geofenceRadiusM?: number;
+    responsiblePerson?: string;
+    file?: File | null;
+  }) => Promise<{ ok: boolean; missionId?: string; error?: string }>;
+  cancelOffsiteMission: (missionId: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Attendance
   checkInAttendance: (payload: {
@@ -212,20 +263,43 @@ interface AppContextValue {
     accuracyM?: number;
     distanceM?: number;
     isOffsite: boolean;
+    workMode?: WorkMode;
+    workModeDetail?: string;
+    locationName?: string;
+    province?: string;
+    taskDetail?: string;
     offsiteReason?: string;
     proofFile?: File | null;
-  }) => Promise<{ ok: boolean; error?: string; warning?: string }>;
+    gpsUnavailable?: boolean;
+    gpsUnavailableReason?: string;
+    offsiteMissionId?: string;
+  }) => Promise<{ ok: boolean; error?: string; warning?: string; recordId?: string }>;
   checkOutAttendance: (
     recordId: string,
     lat?: number,
     lng?: number,
-    accuracyM?: number
-  ) => Promise<{ ok: boolean; error?: string }>;
+    accuracyM?: number,
+    opts?: {
+      isOffsite?: boolean;
+      workMode?: WorkMode;
+      workModeDetail?: string;
+      locationName?: string;
+      province?: string;
+      taskDetail?: string;
+      offsiteReason?: string;
+      proofFile?: File | null;
+      gpsUnavailable?: boolean;
+      gpsUnavailableReason?: string;
+    }
+  ) => Promise<{ ok: boolean; error?: string; netMinutes?: number; actualMinutes?: number }>;
   reviewOffsiteAttendance: (
     attendanceId: string,
-    decision: 'approved' | 'rejected',
-    note?: string
+    decision: 'approved' | 'rejected' | 'revision_requested',
+    note?: string,
+    file?: File | null
   ) => Promise<{ ok: boolean; error?: string }>;
+  teacherAcknowledgeAttendance: (attendanceId: string, comment?: string) => Promise<{ ok: boolean; error?: string }>;
+  addAttendanceMessage: (attendanceId: string, body: string, file?: File | null) => Promise<{ ok: boolean; error?: string }>;
   submitAttendanceCorrection: (payload: { workDate: string; requestedCheckIn: string; requestedCheckOut: string; reason: string }) => Promise<{ ok: boolean; message: string }>;
   reviewAttendanceCorrection: (id: string, status: ReviewStatus, mentorNote: string) => Promise<void>;
 
@@ -355,6 +429,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [inviteCodes, setInviteCodes] = useState<MatchInviteCode[]>([]);
   const [matchHistory, setMatchHistory] = useState<MatchHistoryItem[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [attendanceMessages, setAttendanceMessages] = useState<AttendanceMessage[]>([]);
+  const [attendanceHistory, setAttendanceHistory] = useState<AttendanceHistoryItem[]>([]);
+  const [offsiteMissions, setOffsiteMissions] = useState<OffsiteMission[]>([]);
+  const [specialDays, setSpecialDays] = useState<CompanySpecialDay[]>([]);
   const [corrections, setCorrections] = useState<AttendanceCorrection[]>([]);
   const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
@@ -823,23 +901,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
 
       setMentorMatches(
-        (msmRes.data ?? []).map((m: Record<string, unknown>) => ({
-          id: String(m.id),
-          mentorId: String(m.mentor_id),
-          studentId: String(m.student_id),
-          companyBranchId: String(m.company_branch_id),
-          roundId: String(m.round_id),
-          status: m.status as MentorMatch['status'],
-          shiftType: (m.shift_type as ShiftType) ?? 'normal',
-          workStartTime: String(m.work_start_time ?? '08:30').slice(0, 5),
-          workEndTime: String(m.work_end_time ?? '17:30').slice(0, 5),
-          breakMinutes: Number(m.break_minutes ?? 60),
-          holidayDays: Array.isArray(m.holiday_days) ? (m.holiday_days as number[]) : [],
-          isScheduleConfigured: Boolean(m.is_schedule_configured),
-          startedAt: String(m.started_at),
-          endedAt: m.ended_at ? String(m.ended_at) : undefined,
-          endReason: m.end_reason ? String(m.end_reason) : undefined,
-        }))
+        (msmRes.data ?? []).map((m: Record<string, unknown>) => {
+          const isCfg = Boolean(m.schedule_configured ?? m.is_schedule_configured);
+          const rawHolidays = Array.isArray(m.holiday_days)
+            ? (m.holiday_days as unknown[]).map((n) => Number(n)).filter((n) => n >= 0 && n <= 6)
+            : [];
+          return {
+            id: String(m.id),
+            mentorId: String(m.mentor_id),
+            studentId: String(m.student_id),
+            companyBranchId: String(m.company_branch_id),
+            roundId: String(m.round_id),
+            status: m.status as MentorMatch['status'],
+            shiftType: (m.shift_type as ShiftType) ?? 'normal',
+            workStartTime: String(m.work_start_time ?? '08:30').slice(0, 5),
+            workEndTime: String(m.work_end_time ?? '16:30').slice(0, 5),
+            breakMinutes: Number(m.break_minutes ?? 60),
+            breakStartTime: m.break_start_time ? String(m.break_start_time).slice(0, 5) : '12:00',
+            breakEndTime: m.break_end_time ? String(m.break_end_time).slice(0, 5) : '13:00',
+            lateGraceMinutes: m.late_grace_minutes !== null && m.late_grace_minutes !== undefined ? Number(m.late_grace_minutes) : 15,
+            holidayDays: rawHolidays.length > 0 ? rawHolidays : isCfg ? [] : [0, 6],
+            isScheduleConfigured: isCfg,
+            startedAt: String(m.started_at),
+            endedAt: m.ended_at ? String(m.ended_at) : undefined,
+            endReason: m.end_reason ? String(m.end_reason) : undefined,
+          };
+        })
       );
 
       setMatchRequests(
@@ -919,19 +1006,77 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             a.check_in_distance_m !== null && a.check_in_distance_m !== undefined
               ? Number(a.check_in_distance_m)
               : undefined,
+          checkoutDistanceM:
+            a.checkout_distance_m !== null && a.checkout_distance_m !== undefined
+              ? Number(a.checkout_distance_m)
+              : undefined,
           isWithinGeofence:
             typeof a.is_within_geofence === 'boolean' ? a.is_within_geofence : undefined,
           locationWarning: a.location_warning ? String(a.location_warning) : undefined,
           isOffsite: Boolean(a.is_offsite),
           offsiteReason: a.offsite_reason ? String(a.offsite_reason) : undefined,
+          workMode: a.work_mode ? (a.work_mode as WorkMode) : undefined,
+          workModeDetail: a.work_mode_detail ? String(a.work_mode_detail) : undefined,
+          locationName: a.location_name ? String(a.location_name) : undefined,
+          province: a.province ? String(a.province) : undefined,
+          taskDetail: a.task_detail ? String(a.task_detail) : undefined,
+          gpsUnavailable: Boolean(a.gps_unavailable),
+          gpsUnavailableReason: a.gps_unavailable_reason ? String(a.gps_unavailable_reason) : undefined,
           proofPath: a.proof_path ? String(a.proof_path) : undefined,
+          proofName: a.proof_name ? String(a.proof_name) : undefined,
+          proofMime: a.proof_mime ? String(a.proof_mime) : undefined,
+          isCheckoutOffsite: Boolean(a.is_checkout_offsite),
+          checkoutWorkMode: a.checkout_work_mode ? (a.checkout_work_mode as WorkMode) : undefined,
+          checkoutWorkModeDetail: a.checkout_work_mode_detail ? String(a.checkout_work_mode_detail) : undefined,
+          checkoutLocationName: a.checkout_location_name ? String(a.checkout_location_name) : undefined,
+          checkoutProvince: a.checkout_province ? String(a.checkout_province) : undefined,
+          checkoutTaskDetail: a.checkout_task_detail ? String(a.checkout_task_detail) : undefined,
+          checkoutOffsiteReason: a.checkout_offsite_reason ? String(a.checkout_offsite_reason) : undefined,
+          checkoutProofPath: a.checkout_proof_path ? String(a.checkout_proof_path) : undefined,
+          checkoutProofName: a.checkout_proof_name ? String(a.checkout_proof_name) : undefined,
+          checkoutProofMime: a.checkout_proof_mime ? String(a.checkout_proof_mime) : undefined,
+          checkoutGpsUnavailable: Boolean(a.checkout_gps_unavailable),
+          checkoutGpsUnavailableReason: a.checkout_gps_unavailable_reason
+            ? String(a.checkout_gps_unavailable_reason)
+            : undefined,
+          checkoutApprovalStatus: a.checkout_approval_status
+            ? (a.checkout_approval_status as AttendanceRecord['checkoutApprovalStatus'])
+            : undefined,
+          offsiteMissionId: a.offsite_mission_id ? String(a.offsite_mission_id) : undefined,
           breakMinutes: Number(a.break_minutes ?? 60),
+          breakMinutesApplied:
+            a.break_minutes_applied !== null && a.break_minutes_applied !== undefined
+              ? Number(a.break_minutes_applied)
+              : undefined,
+          actualMinutes:
+            a.actual_minutes !== null && a.actual_minutes !== undefined ? Number(a.actual_minutes) : undefined,
+          netMinutes: a.net_minutes !== null && a.net_minutes !== undefined ? Number(a.net_minutes) : undefined,
+          scheduledMinutes:
+            a.scheduled_minutes !== null && a.scheduled_minutes !== undefined
+              ? Number(a.scheduled_minutes)
+              : undefined,
+          approvedMinutes:
+            a.approved_minutes !== null && a.approved_minutes !== undefined ? Number(a.approved_minutes) : undefined,
+          pendingMinutes:
+            a.pending_minutes !== null && a.pending_minutes !== undefined ? Number(a.pending_minutes) : undefined,
+          overtimeMinutes:
+            a.overtime_minutes !== null && a.overtime_minutes !== undefined ? Number(a.overtime_minutes) : undefined,
+          isOutsideSchedule: Boolean(a.is_outside_schedule),
+          scheduledStartTime: a.scheduled_start_time ? String(a.scheduled_start_time).slice(0, 5) : undefined,
+          scheduledEndTime: a.scheduled_end_time ? String(a.scheduled_end_time).slice(0, 5) : undefined,
+          breakStartTime: a.break_start_time ? String(a.break_start_time).slice(0, 5) : undefined,
+          breakEndTime: a.break_end_time ? String(a.break_end_time).slice(0, 5) : undefined,
           netHours: Number(a.net_hours ?? 0),
           status: (a.status as AttendanceRecord['status']) ?? 'present',
           approvalStatus: a.approval_status
             ? (a.approval_status as AttendanceRecord['approvalStatus'])
             : undefined,
           mentorNote: a.mentor_note ? String(a.mentor_note) : undefined,
+          approvedBy: a.approved_by ? String(a.approved_by) : undefined,
+          approvedAt: a.approved_at ? String(a.approved_at) : undefined,
+          teacherAcknowledged: Boolean(a.teacher_acknowledged),
+          teacherAcknowledgedAt: a.teacher_acknowledged_at ? String(a.teacher_acknowledged_at) : undefined,
+          teacherComment: a.teacher_comment ? String(a.teacher_comment) : undefined,
         }))
       );
 
@@ -1067,6 +1212,98 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             oldStatus: h.old_status ? String(h.old_status) : undefined,
             newStatus: h.new_status ? String(h.new_status) : undefined,
             note: h.note ? String(h.note) : undefined,
+            createdAt: String(h.created_at),
+          }))
+        );
+      }
+
+      // Load optional migration-0014 tables gracefully (works even before 0014 is run)
+      const [specRes, missRes, missStuRes, attMsgRes, attHistRes] = await Promise.all([
+        supabase.from('company_special_days').select('*').order('day_date', { ascending: true }),
+        supabase.from('offsite_missions').select('*').order('start_date', { ascending: false }),
+        supabase.from('offsite_mission_students').select('mission_id, student_id'),
+        supabase.from('attendance_messages').select('*').order('created_at', { ascending: true }),
+        supabase.from('attendance_history').select('*').order('created_at', { ascending: true }),
+      ]);
+      if (!specRes.error) {
+        setSpecialDays(
+          (specRes.data ?? []).map((s: Record<string, unknown>) => ({
+            id: String(s.id),
+            companyBranchId: String(s.company_branch_id),
+            mentorMatchId: s.mentor_match_id ? String(s.mentor_match_id) : undefined,
+            dayDate: String(s.day_date),
+            dayType: (s.day_type as 'holiday' | 'working') ?? 'holiday',
+            title: String(s.title ?? ''),
+            note: s.note ? String(s.note) : undefined,
+            createdBy: s.created_by ? String(s.created_by) : undefined,
+            createdAt: String(s.created_at),
+          }))
+        );
+      }
+      if (!missRes.error) {
+        const stuByMission = new Map<string, string[]>();
+        if (!missStuRes.error) {
+          (missStuRes.data ?? []).forEach((ms: Record<string, unknown>) => {
+            const mId = String(ms.mission_id);
+            const list = stuByMission.get(mId) ?? [];
+            list.push(String(ms.student_id));
+            stuByMission.set(mId, list);
+          });
+        }
+        setOffsiteMissions(
+          (missRes.data ?? []).map((m: Record<string, unknown>) => ({
+            id: String(m.id),
+            mentorId: String(m.mentor_id),
+            companyBranchId: String(m.company_branch_id),
+            roundId: String(m.round_id),
+            title: String(m.title ?? ''),
+            description: String(m.description ?? ''),
+            startDate: String(m.start_date),
+            endDate: String(m.end_date),
+            workStartTime: String(m.work_start_time ?? '08:30').slice(0, 5),
+            workEndTime: String(m.work_end_time ?? '16:30').slice(0, 5),
+            breakMinutes: Number(m.break_minutes ?? 60),
+            breakStartTime: String(m.break_start_time ?? '12:00').slice(0, 5),
+            breakEndTime: String(m.break_end_time ?? '13:00').slice(0, 5),
+            locationName: String(m.location_name ?? ''),
+            province: String(m.province ?? ''),
+            latitude: m.latitude !== null && m.latitude !== undefined ? Number(m.latitude) : null,
+            longitude: m.longitude !== null && m.longitude !== undefined ? Number(m.longitude) : null,
+            geofenceRadiusM: Number(m.geofence_radius_m ?? 200),
+            responsiblePerson: String(m.responsible_person ?? ''),
+            docPath: m.doc_path ? String(m.doc_path) : undefined,
+            docName: m.doc_name ? String(m.doc_name) : undefined,
+            docMime: m.doc_mime ? String(m.doc_mime) : undefined,
+            status: (m.status as OffsiteMission['status']) ?? 'active',
+            studentIds: stuByMission.get(String(m.id)) ?? [],
+            createdAt: String(m.created_at),
+          }))
+        );
+      }
+      if (!attMsgRes.error) {
+        setAttendanceMessages(
+          (attMsgRes.data ?? []).map((m: Record<string, unknown>) => ({
+            id: String(m.id),
+            attendanceId: String(m.attendance_id),
+            senderId: String(m.sender_id),
+            senderRole: String(m.sender_role ?? ''),
+            body: String(m.body ?? ''),
+            attachmentPath: m.attachment_path ? String(m.attachment_path) : undefined,
+            attachmentName: m.attachment_name ? String(m.attachment_name) : undefined,
+            attachmentMime: m.attachment_mime ? String(m.attachment_mime) : undefined,
+            createdAt: String(m.created_at),
+          }))
+        );
+      }
+      if (!attHistRes.error) {
+        setAttendanceHistory(
+          (attHistRes.data ?? []).map((h: Record<string, unknown>) => ({
+            id: String(h.id),
+            attendanceId: String(h.attendance_id),
+            actorId: h.actor_id ? String(h.actor_id) : undefined,
+            eventType: String(h.event_type ?? ''),
+            note: h.note ? String(h.note) : undefined,
+            meta: (h.meta as Record<string, unknown>) ?? undefined,
             createdAt: String(h.created_at),
           }))
         );
@@ -1308,6 +1545,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'attendance_records' }, () => {
         refreshAllData();
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'attendance_messages' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'attendance_history' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'offsite_missions' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'company_special_days' }, () => {
+        refreshAllData();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_requests' }, () => {
         refreshAllData();
       })
@@ -1361,10 +1610,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const getAccumulatedHours = useCallback(
     (studentId: string) => {
-      const recorded = attendance
+      const totalApprovedMin = attendance
         .filter((a) => a.studentId === studentId && (!activeRound || a.roundId === activeRound.id))
-        .reduce((sum, a) => sum + (a.netHours || 0), 0);
-      return Number(recorded.toFixed(2));
+        .reduce((sum, a) => sum + computeAttendanceBreakdownLocal(a).approvedMinutes, 0);
+      return Number((totalApprovedMin / 60).toFixed(2));
     },
     [attendance, activeRound]
   );
@@ -2266,7 +2515,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const configureMentorSchedule = useCallback(
-    async (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => {
+    async (
+      matchId: string,
+      cfg: {
+        shiftType: ShiftType;
+        workStartTime: string;
+        workEndTime: string;
+        breakMinutes: number;
+        breakStartTime?: string;
+        breakEndTime?: string;
+        holidayDays: number[];
+        lateGraceMinutes?: number;
+      }
+    ) => {
       const client = requireClient();
       if (!client) return;
       const check = requireUuid(matchId, 'รายการจับคู่พี่เลี้ยง');
@@ -2274,19 +2535,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', check.error);
         return;
       }
-      const { error } = await client.rpc('configure_mentor_schedule_secure', {
+      // Prefer v2 RPC from migration 0014; fall back gracefully to legacy RPC before 0014 runs
+      const { error } = await client.rpc('configure_mentor_schedule_v2', {
         p_match_id: check.value,
         p_shift_type: cfg.shiftType,
         p_work_start_time: cfg.workStartTime,
         p_work_end_time: cfg.workEndTime,
         p_break_minutes: cfg.breakMinutes,
+        p_break_start_time: cfg.breakStartTime || '12:00',
+        p_break_end_time: cfg.breakEndTime || '13:00',
         p_holiday_days: cfg.holidayDays,
+        p_late_grace_minutes: cfg.lateGraceMinutes ?? 15,
       });
-      if (error) toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'บันทึกตารางเวลางานและเปิดสิทธิ์ลงเวลาแล้ว');
+      if (error && (error.code === 'PGRST202' || error.message.includes('configure_mentor_schedule_v2'))) {
+        const legacy = await client.rpc('configure_mentor_schedule_secure', {
+          p_match_id: check.value,
+          p_shift_type: cfg.shiftType,
+          p_work_start_time: cfg.workStartTime,
+          p_work_end_time: cfg.workEndTime,
+          p_break_minutes: cfg.breakMinutes,
+          p_holiday_days: cfg.holidayDays,
+        });
+        if (legacy.error) {
+          toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', legacy.error.message);
+          return;
+        }
+      } else if (error) {
+        toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', error.message);
+        return;
       }
+      await refreshAllData();
+      toast('success', 'บันทึกตารางเวลางาน วันหยุด และเวลาพักแล้ว');
     },
     [refreshAllData, requireClient, toast]
   );
@@ -2328,7 +2607,157 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }));
   }, [requireClient]);
 
-  // --- Attendance (Server-side Haversine verification + Offsite approval) ---
+  // Helper for private attendance-evidence upload (images + PDF up to 10 MB)
+  const uploadAttendanceFile = useCallback(
+    async (file: File): Promise<{ path: string; name: string; mime: string; size: number } | { error: string }> => {
+      const client = requireClient();
+      if (!client || !currentUser) return { error: 'กรุณาเข้าสู่ระบบ' };
+      const allowedMime = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+      if (!allowedMime.includes(file.type)) {
+        return { error: 'รองรับเฉพาะไฟล์ JPG, PNG, WEBP หรือ PDF เท่านั้น' };
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        return { error: 'ไฟล์ต้องมีขนาดไม่เกิน 10 MB' };
+      }
+      const ext = (file.name.split('.').pop() || 'jpg').toLowerCase();
+      const safeExt = ['jpg', 'jpeg', 'png', 'webp', 'pdf'].includes(ext) ? ext : 'jpg';
+      const storagePath = `${currentUser.id}/${crypto.randomUUID()}.${safeExt}`;
+      const { error: upErr } = await client.storage
+        .from(STORAGE_BUCKETS.attendanceEvidence)
+        .upload(storagePath, file, { contentType: file.type, upsert: false });
+      if (upErr) return { error: upErr.message };
+      return { path: storagePath, name: file.name, mime: file.type, size: file.size };
+    },
+    [currentUser, requireClient]
+  );
+
+  // --- Special Days & Offsite Missions ---
+  const addCompanySpecialDay = useCallback(
+    async (payload: {
+      companyBranchId: string;
+      mentorMatchId?: string;
+      dayDate: string;
+      dayType: 'holiday' | 'working';
+      title: string;
+      note?: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('upsert_company_special_day_secure', {
+        p_company_branch_id: payload.companyBranchId,
+        p_day_date: payload.dayDate,
+        p_day_type: payload.dayType,
+        p_title: payload.title.trim(),
+        p_note: nullableText(payload.note),
+        p_mentor_match_id: nullableUuid(payload.mentorMatchId),
+      });
+      if (error) {
+        toast('error', 'บันทึกวันพิเศษไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'บันทึกวันหยุด/วันทำงานพิเศษเรียบร้อย');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const deleteCompanySpecialDay = useCallback(
+    async (id: string): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('delete_company_special_day_secure', { p_id: id });
+      if (error) {
+        toast('error', 'ลบรายการไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ลบรายการวันพิเศษแล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const createOffsiteMission = useCallback(
+    async (payload: {
+      title: string;
+      description: string;
+      studentIds: string[];
+      startDate: string;
+      endDate: string;
+      workStartTime: string;
+      workEndTime: string;
+      breakMinutes: number;
+      locationName: string;
+      province: string;
+      latitude?: number | null;
+      longitude?: number | null;
+      geofenceRadiusM?: number;
+      responsiblePerson?: string;
+      file?: File | null;
+    }): Promise<{ ok: boolean; missionId?: string; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      let docPath: string | null = null;
+      let docName: string | null = null;
+      let docMime: string | null = null;
+      if (payload.file) {
+        const up = await uploadAttendanceFile(payload.file);
+        if ('error' in up) {
+          toast('error', 'อัปโหลดเอกสารประกอบไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        docPath = up.path;
+        docName = up.name;
+        docMime = up.mime;
+      }
+      const { data, error } = await client.rpc('create_offsite_mission_secure', {
+        p_title: payload.title.trim(),
+        p_description: payload.description.trim(),
+        p_student_ids: payload.studentIds,
+        p_start_date: payload.startDate,
+        p_end_date: payload.endDate,
+        p_work_start_time: payload.workStartTime,
+        p_work_end_time: payload.workEndTime,
+        p_break_minutes: payload.breakMinutes,
+        p_location_name: payload.locationName.trim(),
+        p_province: payload.province.trim(),
+        p_latitude: typeof payload.latitude === 'number' ? payload.latitude : null,
+        p_longitude: typeof payload.longitude === 'number' ? payload.longitude : null,
+        p_geofence_radius_m: payload.geofenceRadiusM ?? 200,
+        p_responsible_person: nullableText(payload.responsiblePerson),
+        p_doc_path: docPath,
+        p_doc_name: docName,
+        p_doc_mime: docMime,
+      });
+      if (error) {
+        toast('error', 'สร้างภารกิจนอกสถานที่ไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'มอบหมายภารกิจนอกสถานที่สำเร็จ', 'ระบบแจ้งเตือนนักศึกษาและครูนิเทศแล้ว');
+      return { ok: true, missionId: data ? String(data) : undefined };
+    },
+    [refreshAllData, requireClient, toast, uploadAttendanceFile]
+  );
+
+  const cancelOffsiteMission = useCallback(
+    async (missionId: string): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('cancel_offsite_mission_secure', { p_mission_id: missionId });
+      if (error) {
+        toast('error', 'ยกเลิกภารกิจไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ยกเลิกภารกิจนอกสถานที่แล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  // --- Attendance V2 (Unlimited offsite distance, 8 work modes, no-GPS fallback, independent checkout) ---
   const checkInAttendance = useCallback(
     async (payload: {
       lat?: number;
@@ -2336,9 +2765,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       accuracyM?: number;
       distanceM?: number;
       isOffsite: boolean;
+      workMode?: WorkMode;
+      workModeDetail?: string;
+      locationName?: string;
+      province?: string;
+      taskDetail?: string;
       offsiteReason?: string;
       proofFile?: File | null;
-    }): Promise<{ ok: boolean; error?: string; warning?: string }> => {
+      gpsUnavailable?: boolean;
+      gpsUnavailableReason?: string;
+      offsiteMissionId?: string;
+    }): Promise<{ ok: boolean; error?: string; warning?: string; recordId?: string }> => {
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนลงเวลา' };
       const match = getActiveMentorMatch(currentUser.id);
@@ -2348,34 +2785,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: msg };
       }
 
-      let proofPath: string | null = null;
+      let uploaded: { path: string; name: string; mime: string; size: number } | null = null;
       if (payload.proofFile) {
-        const ext = (payload.proofFile.name.split('.').pop() || 'jpg').toLowerCase();
-        const allowedExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext) ? ext : 'jpg';
-        const mime =
-          payload.proofFile.type === 'image/png'
-            ? 'image/png'
-            : payload.proofFile.type === 'image/webp'
-            ? 'image/webp'
-            : 'image/jpeg';
-        const storagePath = `${currentUser.id}/${crypto.randomUUID()}.${allowedExt}`;
-        const { error: upErr } = await client.storage
-          .from(STORAGE_BUCKETS.attendanceEvidence)
-          .upload(storagePath, payload.proofFile, { contentType: mime, upsert: false });
-        if (upErr) {
-          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', upErr.message);
-          return { ok: false, error: upErr.message };
+        const up = await uploadAttendanceFile(payload.proofFile);
+        if ('error' in up) {
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
         }
-        proofPath = storagePath;
+        uploaded = up;
       }
 
-      const { data, error } = await client.rpc('record_attendance_check_in', {
+      const mode: WorkMode = payload.workMode ?? (payload.isOffsite ? 'offsite' : 'onsite');
+      const { data, error } = await client.rpc('record_attendance_check_in_v2', {
         p_lat: typeof payload.lat === 'number' ? payload.lat : null,
         p_lng: typeof payload.lng === 'number' ? payload.lng : null,
         p_accuracy_m: typeof payload.accuracyM === 'number' ? payload.accuracyM : null,
-        p_is_offsite: payload.isOffsite,
+        p_work_mode: mode,
+        p_work_mode_detail: nullableText(payload.workModeDetail),
+        p_location_name: nullableText(payload.locationName),
+        p_province: nullableText(payload.province),
+        p_task_detail: nullableText(payload.taskDetail),
         p_offsite_reason: nullableText(payload.offsiteReason),
-        p_proof_path: proofPath,
+        p_proof_path: uploaded?.path ?? null,
+        p_proof_name: uploaded?.name ?? null,
+        p_proof_mime: uploaded?.mime ?? null,
+        p_proof_size: uploaded?.size ?? null,
+        p_gps_unavailable: Boolean(payload.gpsUnavailable),
+        p_gps_unavailable_reason: nullableText(payload.gpsUnavailableReason),
+        p_offsite_mission_id: nullableUuid(payload.offsiteMissionId),
       });
 
       if (error) {
@@ -2384,15 +2821,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       await refreshAllData();
-      const warning = (data as { warning?: string } | null)?.warning ?? undefined;
-      if (payload.isOffsite) {
-        toast('success', 'ส่งคำขอลงเวลานอกพื้นที่แล้ว', 'รอพี่เลี้ยงสถานประกอบการตรวจสอบอนุมัติ');
+      const resObj = (data as { id?: string; warning?: string; approval_status?: string } | null) ?? {};
+      if (resObj.approval_status === 'pending') {
+        toast('success', 'บันทึกเวลาเข้างานจริงแล้ว (รออนุมัติ)', 'ส่งแจ้งเตือนให้พี่เลี้ยงตรวจสอบและแจ้งครูนิเทศรับทราบแล้ว');
       } else {
-        toast('success', 'ลงเวลาเข้างานสำเร็จ', warning);
+        toast('success', 'ลงเวลาเข้างานสำเร็จ', resObj.warning);
       }
-      return { ok: true, warning };
+      return { ok: true, warning: resObj.warning, recordId: resObj.id };
     },
-    [currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast]
+    [currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast, uploadAttendanceFile]
   );
 
   const checkOutAttendance = useCallback(
@@ -2400,54 +2837,162 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       recordId: string,
       lat?: number,
       lng?: number,
-      accuracyM?: number
-    ): Promise<{ ok: boolean; error?: string }> => {
+      accuracyM?: number,
+      opts?: {
+        isOffsite?: boolean;
+        workMode?: WorkMode;
+        workModeDetail?: string;
+        locationName?: string;
+        province?: string;
+        taskDetail?: string;
+        offsiteReason?: string;
+        proofFile?: File | null;
+        gpsUnavailable?: boolean;
+        gpsUnavailableReason?: string;
+      }
+    ): Promise<{ ok: boolean; error?: string; netMinutes?: number; actualMinutes?: number }> => {
       const client = requireClient();
       if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
       const check = requireUuid(recordId, 'รายการลงเวลา');
       if (!check.ok) return { ok: false, error: check.error };
 
-      const { error } = await client.rpc('record_attendance_check_out', {
+      let uploaded: { path: string; name: string; mime: string; size: number } | null = null;
+      if (opts?.proofFile) {
+        const up = await uploadAttendanceFile(opts.proofFile);
+        if ('error' in up) {
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        uploaded = up;
+      }
+
+      const { data, error } = await client.rpc('record_attendance_check_out_v2', {
         p_record_id: check.value,
         p_lat: typeof lat === 'number' ? lat : null,
         p_lng: typeof lng === 'number' ? lng : null,
         p_accuracy_m: typeof accuracyM === 'number' ? accuracyM : null,
+        p_is_offsite: Boolean(opts?.isOffsite),
+        p_work_mode: opts?.workMode ?? null,
+        p_work_mode_detail: nullableText(opts?.workModeDetail),
+        p_location_name: nullableText(opts?.locationName),
+        p_province: nullableText(opts?.province),
+        p_task_detail: nullableText(opts?.taskDetail),
+        p_offsite_reason: nullableText(opts?.offsiteReason),
+        p_proof_path: uploaded?.path ?? null,
+        p_proof_name: uploaded?.name ?? null,
+        p_proof_mime: uploaded?.mime ?? null,
+        p_gps_unavailable: Boolean(opts?.gpsUnavailable),
+        p_gps_unavailable_reason: nullableText(opts?.gpsUnavailableReason),
       });
       if (error) {
         toast('error', 'ลงเวลาออกงานไม่สำเร็จ', error.message);
         return { ok: false, error: error.message };
       }
       await refreshAllData();
-      toast('success', 'ลงเวลาออกงานสำเร็จ');
-      return { ok: true };
+      const resObj = (data as { net_minutes?: number; actual_minutes?: number; is_checkout_offsite?: boolean } | null) ?? {};
+      toast(
+        'success',
+        resObj.is_checkout_offsite ? 'บันทึกเวลาออกงานนอกสถานที่แล้ว (รออนุมัติ)' : 'ลงเวลาออกงานสำเร็จ'
+      );
+      return { ok: true, netMinutes: resObj.net_minutes, actualMinutes: resObj.actual_minutes };
     },
-    [refreshAllData, requireClient, toast]
+    [refreshAllData, requireClient, toast, uploadAttendanceFile]
   );
 
   const reviewOffsiteAttendance = useCallback(
     async (
       attendanceId: string,
-      decision: 'approved' | 'rejected',
-      note?: string
+      decision: 'approved' | 'rejected' | 'revision_requested',
+      note?: string,
+      file?: File | null
     ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
       if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
       const check = requireUuid(attendanceId, 'รายการลงเวลา');
       if (!check.ok) return { ok: false, error: check.error };
-      const { error } = await client.rpc('review_offsite_attendance', {
+      let uploaded: { path: string; name: string; mime: string } | null = null;
+      if (file) {
+        const up = await uploadAttendanceFile(file);
+        if ('error' in up) {
+          toast('error', 'อัปโหลดไฟล์แนบไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        uploaded = up;
+      }
+      const { error } = await client.rpc('review_offsite_attendance_v2', {
         p_attendance_id: check.value,
         p_decision: decision,
         p_note: nullableText(note),
+        p_attachment_path: uploaded?.path ?? null,
+        p_attachment_name: uploaded?.name ?? null,
+        p_attachment_mime: uploaded?.mime ?? null,
       });
       if (error) {
         toast('error', 'บันทึกผลการพิจารณาไม่สำเร็จ', error.message);
         return { ok: false, error: error.message };
       }
       await refreshAllData();
-      toast('success', decision === 'approved' ? 'อนุมัติการลงเวลานอกพื้นที่แล้ว' : 'ไม่อนุมัติการลงเวลานอกพื้นที่แล้ว');
+      toast(
+        'success',
+        decision === 'approved'
+          ? 'อนุมัติการลงเวลานอกสถานที่แล้ว'
+          : decision === 'revision_requested'
+          ? 'ส่งคำขอข้อมูลเพิ่มเติมแล้ว'
+          : 'ไม่อนุมัติการลงเวลานอกสถานที่แล้ว'
+      );
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast, uploadAttendanceFile]
+  );
+
+  const teacherAcknowledgeAttendance = useCallback(
+    async (attendanceId: string, comment?: string): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('teacher_acknowledge_attendance_secure', {
+        p_attendance_id: attendanceId,
+        p_comment: nullableText(comment),
+      });
+      if (error) {
+        toast('error', 'บันทึกการรับทราบไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'รับทราบข้อมูลการลงเวลาแล้ว');
       return { ok: true };
     },
     [refreshAllData, requireClient, toast]
+  );
+
+  const addAttendanceMessage = useCallback(
+    async (attendanceId: string, body: string, file?: File | null): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      let uploaded: { path: string; name: string; mime: string } | null = null;
+      if (file) {
+        const up = await uploadAttendanceFile(file);
+        if ('error' in up) {
+          toast('error', 'อัปโหลดไฟล์แนบไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        uploaded = up;
+      }
+      const { error } = await client.rpc('add_attendance_message_secure', {
+        p_attendance_id: attendanceId,
+        p_body: body.trim(),
+        p_attachment_path: uploaded?.path ?? null,
+        p_attachment_name: uploaded?.name ?? null,
+        p_attachment_mime: uploaded?.mime ?? null,
+      });
+      if (error) {
+        toast('error', 'ส่งข้อความไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ส่งข้อความเรียบร้อย');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast, uploadAttendanceFile]
   );
 
   const submitAttendanceCorrection = useCallback(
@@ -3413,6 +3958,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         inviteCodes,
         matchHistory,
         attendance,
+        attendanceMessages,
+        attendanceHistory,
+        offsiteMissions,
+        specialDays,
         corrections,
         dailyLogs,
         tasks,
@@ -3479,9 +4028,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         configureMentorSchedule,
         searchStudentsForMatching,
         getSuspiciousMatches,
+        addCompanySpecialDay,
+        deleteCompanySpecialDay,
+        createOffsiteMission,
+        cancelOffsiteMission,
         checkInAttendance,
         checkOutAttendance,
         reviewOffsiteAttendance,
+        teacherAcknowledgeAttendance,
+        addAttendanceMessage,
         submitAttendanceCorrection,
         reviewAttendanceCorrection,
         saveDailyLog,
