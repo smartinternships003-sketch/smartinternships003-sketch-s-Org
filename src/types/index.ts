@@ -1,0 +1,396 @@
+export type UserRole = 'student' | 'mentor' | 'teacher' | 'admin';
+
+export type AccountStatus =
+  | 'incomplete'
+  | 'pending_approval'
+  | 'approved'
+  | 'revision_requested'
+  | 'suspended';
+
+export type StudyLevel = 'ปวช.1' | 'ปวช.2' | 'ปวช.3' | 'ปวส.1' | 'ปวส.2';
+
+export type DepartmentName =
+  | 'เทคโนโลยีธุรกิจดิจิทัล'
+  | 'บัญชี'
+  | 'เทคโนโลยีสารสนเทศ'
+  | 'ธุรกิจค้าปลีก'
+  | 'การตลาด'
+  | 'โลจิสติกส์และซัพพลายเชน'
+  | 'การท่องเที่ยว';
+
+export type MatchType = 'teacher_student' | 'mentor_student';
+export type MatchStatus = 'pending' | 'accepted' | 'rejected' | 'cancelled' | 'ended';
+export type ShiftType = 'normal' | 'shift' | 'overnight';
+export type ReviewStatus = 'draft' | 'submitted' | 'approved' | 'revision_requested' | 'rejected';
+
+export interface Profile {
+  id: string;
+  email: string;
+  role: UserRole;
+  isSuperAdmin?: boolean;
+  accountStatus: AccountStatus;
+  isVerified: boolean;
+  emailVerified: boolean;
+  profileCompletion: number;
+  fullName: string;
+  phone: string;
+  avatarUrl?: string;
+  signatureDataUrl?: string;
+  lineId?: string;
+  // Student fields
+  studentCode?: string;
+  department?: DepartmentName;
+  studyLevel?: StudyLevel;
+  studyGroup?: string;
+  emergencyContactName?: string;
+  emergencyContactPhone?: string;
+  // Teacher fields
+  employeeCode?: string;
+  academicPosition?: string;
+  // Mentor fields
+  companyId?: string;
+  companyBranchId?: string;
+  jobTitle?: string;
+  adminReviewNote?: string;
+  createdAt: string;
+}
+
+export interface CompanyBranch {
+  id: string;
+  companyId: string;
+  companyName: string;
+  branchName: string;
+  address: string;
+  province: string;
+  latitude: number;
+  longitude: number;
+  geofenceRadiusM: number;
+  phone: string;
+}
+
+export interface TeacherMatch {
+  id: string;
+  teacherId: string;
+  studentId: string;
+  roundId: string;
+  status: MatchStatus;
+  startedAt: string;
+  endedAt?: string;
+  endReason?: string;
+}
+
+export interface MentorMatch {
+  id: string;
+  mentorId: string;
+  studentId: string;
+  companyBranchId: string;
+  roundId: string;
+  status: MatchStatus;
+  shiftType: ShiftType;
+  workStartTime: string;
+  workEndTime: string;
+  breakMinutes: number;
+  holidayDays: number[]; // 0 = อาทิตย์ .. 6 = เสาร์
+  isScheduleConfigured: boolean;
+  startedAt: string;
+  endedAt?: string;
+  endReason?: string;
+}
+
+export interface MatchRequest {
+  id: string;
+  matchType: MatchType;
+  requesterId: string;
+  targetId: string;
+  studentId: string;
+  companyBranchId?: string;
+  roundId: string;
+  status: MatchStatus;
+  message: string;
+  responseNote?: string;
+  createdAt: string;
+}
+
+export interface MatchInviteCode {
+  id: string;
+  code: string;
+  matchType: MatchType;
+  ownerId: string;
+  companyBranchId?: string;
+  roundId: string;
+  expiresAt: string;
+  usedCount: number;
+  maxUses: number;
+  isActive: boolean;
+}
+
+export interface MatchHistoryItem {
+  id: string;
+  matchType: MatchType;
+  studentId: string;
+  partnerName: string;
+  companyName?: string;
+  action: 'requested' | 'accepted' | 'rejected' | 'cancelled' | 'transferred' | 'ended';
+  note: string;
+  actorName: string;
+  createdAt: string;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  studentId: string;
+  mentorMatchId: string;
+  roundId: string;
+  workDate: string;
+  shiftType: ShiftType;
+  checkInAt?: string;
+  checkOutAt?: string;
+  checkInLat?: number;
+  checkInLng?: number;
+  checkOutLat?: number;
+  checkOutLng?: number;
+  distanceM?: number;
+  isOffsite: boolean;
+  offsiteReason?: string;
+  breakMinutes: number;
+  netHours: number;
+  status: 'present' | 'late' | 'offsite_pending' | 'correction_pending' | 'leave';
+  mentorNote?: string;
+}
+
+export interface AttendanceCorrection {
+  id: string;
+  studentId: string;
+  mentorId: string;
+  workDate: string;
+  requestedCheckIn: string;
+  requestedCheckOut: string;
+  reason: string;
+  status: ReviewStatus;
+  mentorNote?: string;
+  createdAt: string;
+}
+
+export interface DailyLogRevision {
+  revisionNumber: number;
+  summary: string;
+  skillsLearned: string;
+  problems: string;
+  editedAt: string;
+  editedBy: string;
+}
+
+export interface DailyLog {
+  id: string;
+  studentId: string;
+  mentorId?: string;
+  roundId: string;
+  logDate: string;
+  summary: string;
+  skillsLearned: string;
+  problems: string;
+  solutions: string;
+  attachmentNames: string[];
+  studentSignature?: string;
+  mentorSignature?: string;
+  status: ReviewStatus;
+  mentorFeedback?: string;
+  revisionNumber: number;
+  revisions: DailyLogRevision[];
+  updatedAt: string;
+}
+
+export interface TaskItem {
+  id: string;
+  mentorId: string;
+  roundId: string;
+  title: string;
+  description: string;
+  priority: 'low' | 'medium' | 'high' | 'urgent';
+  dueAt: string;
+  maxScore: number;
+  assignedStudentIds: string[];
+  createdAt: string;
+}
+
+export interface TaskSubmissionVersion {
+  versionNumber: number;
+  note: string;
+  fileNames: string[];
+  isLate: boolean;
+  submittedAt: string;
+  score?: number;
+  feedback?: string;
+  status: ReviewStatus;
+}
+
+export interface TaskAssignment {
+  id: string;
+  taskId: string;
+  studentId: string;
+  status: 'assigned' | 'in_progress' | 'submitted' | 'revision_requested' | 'approved' | 'late';
+  extendedDueAt?: string;
+  latestScore?: number;
+  versions: TaskSubmissionVersion[];
+  extensionRequest?: {
+    requestedDueAt: string;
+    reason: string;
+    status: ReviewStatus;
+  };
+}
+
+export interface LeaveRequest {
+  id: string;
+  studentId: string;
+  mentorId?: string;
+  teacherId?: string;
+  roundId: string;
+  leaveType: 'sick' | 'personal';
+  durationType: 'full_day' | 'half_day_morning' | 'half_day_afternoon';
+  startDate: string;
+  endDate: string;
+  reason: string;
+  evidenceName?: string;
+  mentorStatus: ReviewStatus;
+  mentorNote?: string;
+  teacherAcknowledged: boolean;
+  createdAt: string;
+}
+
+export interface EvaluationCriterion {
+  id: string;
+  evaluatorRole: 'mentor' | 'teacher';
+  category: string;
+  title: string;
+  maxScore: number;
+  isActive: boolean;
+}
+
+export interface EvaluationRecord {
+  id: string;
+  studentId: string;
+  evaluatorId: string;
+  evaluatorRole: 'mentor' | 'teacher';
+  roundId: string;
+  scores: Record<string, number>;
+  totalScore: number;
+  maxPossibleScore: number;
+  percentage: number;
+  resultLabel: string;
+  comments: string;
+  signatureDataUrl?: string;
+  isFinalized: boolean;
+  updatedAt: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  userId: string;
+  title: string;
+  body: string;
+  category: 'matching' | 'attendance' | 'task' | 'leave' | 'supervision' | 'verification' | 'chat';
+  isRead: boolean;
+  createdAt: string;
+  linkPath?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: UserRole;
+  content: string;
+  fileName?: string;
+  fileType?: string;
+  createdAt: string;
+}
+
+export interface ChatRoom {
+  id: string;
+  title: string;
+  studentId: string;
+  mentorId?: string;
+  teacherId?: string;
+  roomType: 'student_mentor' | 'student_teacher' | 'group';
+}
+
+export interface Announcement {
+  id: string;
+  title: string;
+  body: string;
+  authorName: string;
+  targetRoles: UserRole[];
+  isPinned: boolean;
+  publishedAt: string;
+}
+
+export interface ConfidentialReport {
+  id: string;
+  reporterId: string;
+  reporterName: string;
+  category: string;
+  subject: string;
+  details: string;
+  isAnonymous: boolean;
+  status: 'open' | 'reviewing' | 'resolved' | 'closed';
+  adminResponse?: string;
+  createdAt: string;
+}
+
+export interface SupervisionItem {
+  id: string;
+  teacherId: string;
+  studentId: string;
+  mentorId?: string;
+  roundId: string;
+  visitNumber: number;
+  mode: 'onsite' | 'online';
+  scheduledAt: string;
+  locationOrLink: string;
+  studentStatus: 'pending' | 'confirmed' | 'reschedule_requested';
+  rescheduleNote?: string;
+  mentorNotified: boolean;
+  summary?: string;
+  strengths?: string;
+  recommendations?: string;
+  evidenceNames: string[];
+  completedAt?: string;
+}
+
+export interface DocumentChecklistItem {
+  id: string;
+  studentId: string;
+  docCode: string;
+  docTitle: string;
+  isRequired: boolean;
+  isCompleted: boolean;
+  fileName?: string;
+  updatedAt: string;
+}
+
+export interface InternshipRound {
+  id: string;
+  name: string;
+  academicYear: string;
+  startDate: string;
+  endDate: string;
+  requiredHours: number;
+  isClosed: boolean;
+}
+
+export interface AuditLogItem {
+  id: string;
+  actorName: string;
+  action: string;
+  tableName: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface ToastMessage {
+  id: string;
+  type: 'success' | 'error' | 'info' | 'warning';
+  title: string;
+  description?: string;
+}

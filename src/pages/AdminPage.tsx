@@ -1,0 +1,677 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  RotateCcw,
+  Ban,
+  Upload,
+  Download,
+  Building2,
+  Plus,
+  Lock,
+  ArrowLeftRight,
+  Settings,
+} from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import {
+  ACCOUNT_STATUS_LABELS,
+  DEPARTMENTS,
+  ROLE_SHORT_LABELS,
+  STUDY_LEVELS,
+  formatThaiDate,
+} from '../data/constants';
+import { exportJsonBackup, parseSpreadsheetFile } from '../lib/exportUtils';
+import { PageHeader, StatusText, VerifiedBadge } from '../components/ui/Common';
+import type { DepartmentName, StudyLevel, UserRole } from '../types';
+
+export function AdminPage() {
+  const {
+    currentUser,
+    profiles,
+    branches,
+    rounds,
+    studyGroups,
+    centralSettings,
+    evalCriteria,
+    auditLogs,
+    adminUpdateUserStatus,
+    adminAddBranch,
+    adminAddRound,
+    adminCloseRound,
+    adminAddStudyGroup,
+    adminSaveSettings,
+    adminAddCriterion,
+    adminToggleCriterion,
+    adminTransferMentor,
+    adminReassignTeacher,
+    adminImportUsers,
+    toast,
+  } = useApp();
+
+  const currentBeYear = String(new Date().getFullYear() + 543);
+  const [tab, setTab] = useState<'users' | 'companies' | 'groups' | 'rounds' | 'transfer' | 'criteria' | 'settings' | 'audit'>('users');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchNote, setBatchNote] = useState('');
+
+  // Study Groups form (real data loaded from Supabase via AppContext)
+  const [sgDept, setSgDept] = useState<DepartmentName>(DEPARTMENTS[0]);
+  const [sgLevel, setSgLevel] = useState<StudyLevel>('ปวส.2');
+  const [sgRoom, setSgRoom] = useState('');
+  const [sgYear, setSgYear] = useState(currentBeYear);
+
+  // Central Settings form (synced with Supabase system_settings)
+  const [settingMaxUploadMb, setSettingMaxUploadMb] = useState(centralSettings.maxUploadMb);
+  const [settingRetroDays, setSettingRetroDays] = useState(centralSettings.maxRetroactiveDays);
+  const [settingGeoRadius, setSettingGeoRadius] = useState(centralSettings.defaultGeofenceRadiusM);
+  const [settingDefaultHours, setSettingDefaultHours] = useState(centralSettings.defaultRequiredHours);
+
+  useEffect(() => {
+    setSettingMaxUploadMb(centralSettings.maxUploadMb);
+    setSettingRetroDays(centralSettings.maxRetroactiveDays);
+    setSettingGeoRadius(centralSettings.defaultGeofenceRadiusM);
+    setSettingDefaultHours(centralSettings.defaultRequiredHours);
+  }, [centralSettings]);
+
+  // Company form
+  const [compName, setCompName] = useState('');
+  const [branchName, setBranchName] = useState('');
+  const [branchAddr, setBranchAddr] = useState('');
+  const [branchProvince, setBranchProvince] = useState('');
+  const [branchPhone, setBranchPhone] = useState('');
+  const [branchLat, setBranchLat] = useState('');
+  const [branchLng, setBranchLng] = useState('');
+  const [branchRadius, setBranchRadius] = useState(String(centralSettings.defaultGeofenceRadiusM));
+
+  // Round form
+  const [roundName, setRoundName] = useState('');
+  const [roundYear, setRoundYear] = useState(currentBeYear);
+  const [roundStart, setRoundStart] = useState('');
+  const [roundEnd, setRoundEnd] = useState('');
+  const [reqHours, setReqHours] = useState(centralSettings.defaultRequiredHours);
+
+  // Transfer form (no hardcoded IDs or reasons)
+  const [trStudent, setTrStudent] = useState('');
+  const [trMentor, setTrMentor] = useState('');
+  const [trBranch, setTrBranch] = useState('');
+  const [trTeacher, setTrTeacher] = useState('');
+  const [trReason, setTrReason] = useState('');
+
+  // Criterion form
+  const [crRole, setCrRole] = useState<'mentor' | 'teacher'>('mentor');
+  const [crCategory, setCrCategory] = useState('');
+  const [crTitle, setCrTitle] = useState('');
+  const [crMax, setCrMax] = useState(10);
+
+  if (!currentUser || currentUser.role !== 'admin') {
+    return (
+      <div>
+        <PageHeader title="ไม่มีสิทธิ์เข้าถึง" subtitle="หน้านี้สงวนไว้สำหรับผู้ดูแลระบบ (Admin / Super Admin) เท่านั้น" />
+      </div>
+    );
+  }
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleImportSpreadsheet = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const rows = await parseSpreadsheetFile(file);
+      const mapped = rows.map((r) => ({
+        email: r.email || r['อีเมล'] || '',
+        fullName: r.full_name || r['ชื่อ-นามสกุล'] || r['ชื่อ'] || '',
+        role: (r.role || 'student') as UserRole,
+        department: (r.department || r['สาขาวิชา']) as DepartmentName | undefined,
+        studyLevel: (r.study_level || r['ระดับชั้น']) as StudyLevel | undefined,
+        studentCode: r.student_code || r['รหัสนักศึกษา'],
+      }));
+      const res = await adminImportUsers(mapped);
+      if (res.ok) {
+        toast('success', 'นำเข้าข้อมูลผู้ใช้สำเร็จ', res.message);
+      } else {
+        toast('error', 'นำเข้าข้อมูลไม่สำเร็จ', res.message);
+      }
+    } catch {
+      toast('error', 'ไม่สามารถอ่านไฟล์ได้', 'รองรับเฉพาะไฟล์ .xlsx และ .csv');
+    }
+    e.target.value = '';
+  };
+
+  const handleBackup = () => {
+    exportJsonBackup(
+      { exportedAt: new Date().toISOString(), profiles, branches, rounds, evalCriteria, auditLogs },
+      `smart_internship_backup_${new Date().toISOString().slice(0, 10)}.json`
+    );
+    toast('success', 'ดาวน์โหลดไฟล์สำรองข้อมูล JSON แล้ว');
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="ศูนย์บริหารจัดการระบบ (Administration)"
+        subtitle="อนุมัติบัญชีแบบกลุ่ม นำเข้า Excel/CSV จัดการสถานประกอบการ รอบฝึกงาน การย้ายฝ่าย เกณฑ์ประเมิน สำรองข้อมูล และ Audit Log"
+        actions={
+          <button
+            type="button"
+            onClick={handleBackup}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Download size={14} /> สำรองข้อมูล (JSON)
+          </button>
+        }
+      />
+
+      <div className="flex flex-wrap gap-1 p-1 bg-[#F1F5F9] rounded-lg w-fit">
+        {[
+          { k: 'users', l: 'ผู้ใช้งาน & อนุมัติ' },
+          { k: 'companies', l: 'สถานประกอบการ & สาขา' },
+          { k: 'groups', l: 'กลุ่มเรียน & ปีการศึกษา' },
+          { k: 'rounds', l: 'รอบฝึกงาน' },
+          { k: 'transfer', l: 'เปลี่ยนครู / ย้ายบริษัท' },
+          { k: 'criteria', l: 'เกณฑ์ประเมิน' },
+          { k: 'settings', l: 'ตั้งค่ากลางระบบ' },
+          { k: 'audit', l: 'Audit Log' },
+        ].map((item) => (
+          <button
+            key={item.k}
+            type="button"
+            onClick={() => setTab(item.k as typeof tab)}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+              tab === item.k ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+            }`}
+          >
+            {item.l}
+          </button>
+        ))}
+      </div>
+
+      {/* USERS & BATCH VERIFICATION */}
+      {tab === 'users' && (
+        <div className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
+          <div className="p-4 border-b border-[#E6EAF2] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={batchNote}
+                onChange={(e) => setBatchNote(e.target.value)}
+                placeholder="หมายเหตุ (ถ้ามี)..."
+                className="px-3 py-1.5 text-xs rounded-lg border border-[#E6EAF2] w-48"
+              />
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={() => {
+                  adminUpdateUserStatus(selectedIds, 'approved', batchNote);
+                  setSelectedIds([]);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#059669] disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+              >
+                <Check size={13} /> อนุมัติ ({selectedIds.length})
+              </button>
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={() => {
+                  adminUpdateUserStatus(selectedIds, 'revision_requested', batchNote || 'กรุณาแก้ไขข้อมูลให้ครบถ้วน');
+                  setSelectedIds([]);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#FDE68A] bg-[#FFFBEB] disabled:opacity-40 text-[#B45309] text-xs font-semibold cursor-pointer"
+              >
+                <RotateCcw size={13} /> ส่งกลับแก้ไข
+              </button>
+              <button
+                type="button"
+                disabled={selectedIds.length === 0}
+                onClick={() => {
+                  adminUpdateUserStatus(selectedIds, 'suspended', batchNote || 'ระงับชั่วคราว');
+                  setSelectedIds([]);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] disabled:opacity-40 text-[#B91C1C] text-xs font-semibold cursor-pointer"
+              >
+                <Ban size={13} /> ระงับบัญชี
+              </button>
+            </div>
+            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EFF6FF] text-[#1D4ED8] text-xs font-semibold cursor-pointer whitespace-nowrap">
+              <Upload size={14} /> Import Excel / CSV
+              <input type="file" accept=".xlsx,.csv" className="hidden" onChange={handleImportSpreadsheet} />
+            </label>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-[#F8FAFC] text-xs text-[#5B677D] border-b border-[#E6EAF2]">
+                <tr>
+                  <th className="py-3 px-4 w-10"></th>
+                  <th className="py-3 px-4 font-semibold">ชื่อ–นามสกุล</th>
+                  <th className="py-3 px-4 font-semibold">บทบาท</th>
+                  <th className="py-3 px-4 font-semibold">สาขาวิชา / ระดับ</th>
+                  <th className="py-3 px-4 font-semibold text-right">โปรไฟล์</th>
+                  <th className="py-3 px-4 font-semibold">สถานะ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E6EAF2]">
+                {profiles.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-xs text-[#7A869A]">
+                      ยังไม่มีข้อมูลผู้ใช้งานในระบบ
+                    </td>
+                  </tr>
+                ) : (
+                  profiles.map((p) => (
+                    <tr key={p.id} className="hover:bg-[#F8FAFC]">
+                      <td className="py-3 px-4">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(p.id)}
+                          onChange={() => toggleSelect(p.id)}
+                        />
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-1 font-medium text-[#172033]">
+                          <span>{p.fullName}</span>
+                          <VerifiedBadge verified={p.isVerified} size={14} />
+                        </div>
+                        <p className="text-xs text-[#7A869A]">{p.email}</p>
+                      </td>
+                      <td className="py-3 px-4 text-xs">{ROLE_SHORT_LABELS[p.role]}</td>
+                      <td className="py-3 px-4 text-xs text-[#5B677D]">
+                        {p.department ? `${p.department}${p.studyLevel ? ` · ${p.studyLevel}` : ''}` : '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono text-xs tabular-nums">{p.profileCompletion}%</td>
+                      <td className="py-3 px-4">
+                        <StatusText
+                          tone={
+                            p.accountStatus === 'approved'
+                              ? 'green'
+                              : p.accountStatus === 'pending_approval'
+                              ? 'blue'
+                              : p.accountStatus === 'revision_requested'
+                              ? 'amber'
+                              : p.accountStatus === 'suspended'
+                              ? 'red'
+                              : 'gray'
+                          }
+                          label={ACCOUNT_STATUS_LABELS[p.accountStatus]}
+                        />
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* COMPANIES & DEPARTMENTS */}
+      {tab === 'companies' && (
+        <div className="grid lg:grid-cols-2 gap-6">
+          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-4">
+            <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
+              <Building2 size={18} className="text-[#2563EB]" /> เพิ่มสถานประกอบการ / สาขาใหม่
+            </h2>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                await adminAddBranch({
+                  companyName: compName.trim(),
+                  branchName: branchName.trim(),
+                  address: branchAddr.trim(),
+                  province: branchProvince.trim(),
+                  latitude: branchLat.trim() ? Number(branchLat) : 0,
+                  longitude: branchLng.trim() ? Number(branchLng) : 0,
+                  geofenceRadiusM: Number(branchRadius) || centralSettings.defaultGeofenceRadiusM,
+                  phone: branchPhone.trim(),
+                });
+                setCompName('');
+                setBranchName('');
+                setBranchAddr('');
+                setBranchProvince('');
+                setBranchPhone('');
+                setBranchLat('');
+                setBranchLng('');
+              }}
+              className="space-y-3"
+            >
+              <input required value={compName} onChange={(e) => setCompName(e.target.value)} placeholder="ชื่อบริษัท / องค์กร" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+              <input required value={branchName} onChange={(e) => setBranchName(e.target.value)} placeholder="ชื่อสาขา" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+              <input required value={branchAddr} onChange={(e) => setBranchAddr(e.target.value)} placeholder="ที่อยู่สาขา" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+              <div className="grid grid-cols-2 gap-3">
+                <input required value={branchProvince} onChange={(e) => setBranchProvince(e.target.value)} placeholder="จังหวัด" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+                <input value={branchPhone} onChange={(e) => setBranchPhone(e.target.value)} placeholder="เบอร์ติดต่อ" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <input type="number" step="any" value={branchLat} onChange={(e) => setBranchLat(e.target.value)} placeholder="ละติจูด (ถ้ามี)" className="w-full px-3 py-2 text-xs rounded-lg border border-[#E6EAF2] tabular-nums" />
+                <input type="number" step="any" value={branchLng} onChange={(e) => setBranchLng(e.target.value)} placeholder="ลองจิจูด (ถ้ามี)" className="w-full px-3 py-2 text-xs rounded-lg border border-[#E6EAF2] tabular-nums" />
+                <input type="number" min={50} max={2000} value={branchRadius} onChange={(e) => setBranchRadius(e.target.value)} placeholder="รัศมี (ม.)" className="w-full px-3 py-2 text-xs rounded-lg border border-[#E6EAF2] tabular-nums" />
+              </div>
+              <button type="submit" className="w-full py-2 rounded-lg bg-[#2563EB] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 cursor-pointer">
+                <Plus size={14} /> บันทึกสถานประกอบการ
+              </button>
+            </form>
+
+            <div className="pt-4 border-t border-[#E6EAF2]">
+              <h3 className="text-sm font-semibold text-[#172033] mb-2">7 สาขาวิชาของวิทยาลัยพณิชยการอินทราชัย</h3>
+              <ul className="space-y-1 text-xs text-[#334155]">
+                {DEPARTMENTS.map((d, idx) => (
+                  <li key={d}>{idx + 1}. {d}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 divide-y divide-[#E6EAF2]">
+            {branches.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#7A869A]">ยังไม่มีข้อมูลสถานประกอบการในระบบ</p>
+            ) : (
+              branches.map((b) => (
+                <div key={b.id} className="py-3.5 first:pt-0 last:pb-0">
+                  <div className="text-sm font-semibold text-[#172033]">{b.companyName}</div>
+                  <p className="text-xs text-[#2563EB] font-medium">{b.branchName}</p>
+                  <p className="text-xs text-[#5B677D] mt-0.5">
+                    {b.address}{b.province ? ` · ${b.province}` : ''}{b.phone ? ` · โทร. ${b.phone}` : ''}
+                  </p>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ROUNDS */}
+      {tab === 'rounds' && (
+        <div className="grid lg:grid-cols-2 gap-6">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await adminAddRound({
+                name: roundName.trim(),
+                academicYear: roundYear.trim(),
+                startDate: roundStart,
+                endDate: roundEnd,
+                requiredHours: reqHours,
+              });
+              setRoundName('');
+              setRoundStart('');
+              setRoundEnd('');
+            }}
+            className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-3"
+          >
+            <h2 className="text-base font-semibold text-[#172033]">เปิดรอบการฝึกงานใหม่</h2>
+            <input required value={roundName} onChange={(e) => setRoundName(e.target.value)} placeholder={`ชื่อรอบ เช่น ภาคเรียนที่ 1/${currentBeYear}`} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+            <div className="grid grid-cols-2 gap-3">
+              <input required value={roundYear} onChange={(e) => setRoundYear(e.target.value)} placeholder="ปีการศึกษา (พ.ศ.)" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+              <input required type="number" min={1} value={reqHours} onChange={(e) => setReqHours(Number(e.target.value))} placeholder="ชั่วโมงเกณฑ์" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <input required type="date" value={roundStart} onChange={(e) => setRoundStart(e.target.value)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+              <input required type="date" value={roundEnd} onChange={(e) => setRoundEnd(e.target.value)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+            </div>
+            <button type="submit" className="w-full py-2 rounded-lg bg-[#2563EB] text-white text-xs font-semibold cursor-pointer">เปิดรอบฝึกงาน</button>
+          </form>
+
+          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 divide-y divide-[#E6EAF2]">
+            {rounds.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#7A869A]">ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน</p>
+            ) : (
+              rounds.map((r) => (
+                <div key={r.id} className="py-3.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-semibold text-[#172033]">{r.name}</div>
+                    <p className="text-xs text-[#5B677D]">
+                      {formatThaiDate(r.startDate)} – {formatThaiDate(r.endDate)} · เกณฑ์ {r.requiredHours} ชม.
+                    </p>
+                  </div>
+                  {r.isClosed ? (
+                    <StatusText tone="gray" label="ปิดรอบแล้ว" />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => adminCloseRound(r.id)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#FECACA] text-[#B91C1C] text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      <Lock size={12} /> ปิดรอบ
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* INDEPENDENT TRANSFER */}
+      {tab === 'transfer' && (
+        <div className="bg-white rounded-xl border border-[#E6EAF2] p-6 space-y-5 max-w-3xl">
+          <div>
+            <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
+              <ArrowLeftRight size={18} className="text-[#DB2777]" /> เปลี่ยนครูนิเทศ หรือ ย้ายสถานประกอบการแบบแยกอิสระ
+            </h2>
+            <p className="text-xs text-[#5B677D] mt-1">
+              การเปลี่ยนพี่เลี้ยงไม่กระทบครูนิเทศ และการเปลี่ยนครูนิเทศไม่กระทบพี่เลี้ยง ชั่วโมงฝึกงานเดิมยังคงอยู่ครบถ้วน
+            </p>
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium mb-1">นักศึกษา</label>
+              <select value={trStudent} onChange={(e) => setTrStudent(e.target.value)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+                <option value="">— เลือกนักศึกษา —</option>
+                {profiles.filter((p) => p.role === 'student').map((s) => <option key={s.id} value={s.id}>{s.fullName}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">เหตุผลในการปรับเปลี่ยน</label>
+              <input value={trReason} onChange={(e) => setTrReason(e.target.value)} placeholder="ระบุเหตุผลในการย้าย/เปลี่ยน..." className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-5 pt-3 border-t border-[#E6EAF2]">
+            <div className="space-y-3">
+              <h3 className="text-sm font-semibold text-[#1D4ED8]">ย้ายพี่เลี้ยง / สถานประกอบการ</h3>
+              <select value={trMentor} onChange={(e) => setTrMentor(e.target.value)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+                <option value="">— เลือกพี่เลี้ยง —</option>
+                {profiles.filter((p) => p.role === 'mentor').map((m) => <option key={m.id} value={m.id}>{m.fullName}</option>)}
+              </select>
+              <select value={trBranch} onChange={(e) => setTrBranch(e.target.value)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+                <option value="">— เลือกสาขาสถานประกอบการ —</option>
+                {branches.map((b) => <option key={b.id} value={b.id}>{b.companyName} — {b.branchName}</option>)}
+              </select>
+              <button
+                type="button"
+                disabled={!trStudent || !trMentor || !trBranch || !trReason.trim()}
+                onClick={async () => {
+                  await adminTransferMentor(trStudent, trMentor, trBranch, trReason.trim());
+                  setTrReason('');
+                }}
+                className="w-full py-2 rounded-lg bg-[#2563EB] disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+              >
+                ยืนยันย้ายสถานประกอบการ
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <h3 className="text-sm font-semibold text-[#BE185D]">เปลี่ยนครูนิเทศ</h3>
+              <select value={trTeacher} onChange={(e) => setTrTeacher(e.target.value)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+                <option value="">— เลือกครูนิเทศ —</option>
+                {profiles.filter((p) => p.role === 'teacher').map((t) => <option key={t.id} value={t.id}>{t.fullName}</option>)}
+              </select>
+              <button
+                type="button"
+                disabled={!trStudent || !trTeacher || !trReason.trim()}
+                onClick={async () => {
+                  await adminReassignTeacher(trStudent, trTeacher, trReason.trim());
+                  setTrReason('');
+                }}
+                className="w-full py-2 rounded-lg bg-[#DB2777] disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+              >
+                ยืนยันเปลี่ยนครูนิเทศ
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EVALUATION CRITERIA */}
+      {tab === 'criteria' && (
+        <div className="grid lg:grid-cols-2 gap-6">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              adminAddCriterion({ evaluatorRole: crRole, category: crCategory, title: crTitle, maxScore: crMax, isActive: true });
+              setCrTitle('');
+            }}
+            className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-3"
+          >
+            <h2 className="text-base font-semibold text-[#172033]">เพิ่มเกณฑ์การประเมิน</h2>
+            <select value={crRole} onChange={(e) => setCrRole(e.target.value as 'mentor' | 'teacher')} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+              <option value="mentor">แบบประเมินพี่เลี้ยง</option>
+              <option value="teacher">แบบประเมินครูนิเทศ</option>
+            </select>
+            <input required value={crCategory} onChange={(e) => setCrCategory(e.target.value)} placeholder="หมวดหมู่" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+            <input required value={crTitle} onChange={(e) => setCrTitle(e.target.value)} placeholder="หัวข้อเกณฑ์การให้คะแนน" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+            <input type="number" min={1} max={100} value={crMax} onChange={(e) => setCrMax(Number(e.target.value))} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+            <button type="submit" className="w-full py-2 rounded-lg bg-[#2563EB] text-white text-xs font-semibold cursor-pointer">เพิ่มเกณฑ์</button>
+          </form>
+
+          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 divide-y divide-[#E6EAF2]">
+            {evalCriteria.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#7A869A]">ยังไม่มีเกณฑ์การประเมินในระบบ</p>
+            ) : (
+              evalCriteria.map((c) => (
+                <div key={c.id} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-medium text-[#172033]">{c.title}</p>
+                    <p className="text-xs text-[#5B677D]">
+                      {c.evaluatorRole === 'mentor' ? 'พี่เลี้ยง' : 'ครูนิเทศ'} · {c.category} · {c.maxScore} คะแนน
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => adminToggleCriterion(c.id)}
+                    className={`text-xs font-semibold cursor-pointer ${c.isActive ? 'text-[#059669]' : 'text-[#94A3B8]'}`}
+                  >
+                    {c.isActive ? 'เปิดใช้' : 'ปิดไว้'}
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* STUDY GROUPS & ACADEMIC YEARS */}
+      {tab === 'groups' && (
+        <div className="grid lg:grid-cols-2 gap-6">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await adminAddStudyGroup({
+                department: sgDept,
+                level: sgLevel,
+                roomCode: sgRoom.trim(),
+                year: sgYear.trim(),
+              });
+              setSgRoom('');
+            }}
+            className="bg-white rounded-xl border border-[#E6EAF2] p-5 space-y-3"
+          >
+            <h2 className="text-base font-semibold text-[#172033]">เพิ่มกลุ่มเรียน / ปีการศึกษา</h2>
+            <select value={sgDept} onChange={(e) => setSgDept(e.target.value as DepartmentName)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+              {DEPARTMENTS.map((d) => <option key={d} value={d}>{d}</option>)}
+            </select>
+            <div className="grid grid-cols-2 gap-3">
+              <select value={sgLevel} onChange={(e) => setSgLevel(e.target.value as StudyLevel)} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white">
+                {STUDY_LEVELS.map((l) => <option key={l} value={l}>{l}</option>)}
+              </select>
+              <input value={sgYear} onChange={(e) => setSgYear(e.target.value)} placeholder="ปีการศึกษา พ.ศ." className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+            </div>
+            <input required value={sgRoom} onChange={(e) => setSgRoom(e.target.value)} placeholder="รหัสห้อง/กลุ่มเรียน เช่น บช.2/1" className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]" />
+            <button type="submit" className="w-full py-2 rounded-lg bg-[#2563EB] text-white text-xs font-semibold cursor-pointer">
+              เพิ่มกลุ่มเรียน
+            </button>
+          </form>
+
+          <div className="bg-white rounded-xl border border-[#E6EAF2] p-5 divide-y divide-[#E6EAF2]">
+            {studyGroups.length === 0 ? (
+              <p className="py-8 text-center text-xs text-[#7A869A]">ยังไม่มีข้อมูลกลุ่มเรียนในระบบ</p>
+            ) : (
+              studyGroups.map((g) => (
+                <div key={g.id} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-[#172033]">{g.roomCode} · {g.level}</p>
+                    <p className="text-xs text-[#5B677D]">{g.department}</p>
+                  </div>
+                  {g.year ? <span className="text-xs font-mono text-[#1D4ED8] tabular-nums">ปีการศึกษา {g.year}</span> : null}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* CENTRAL SETTINGS */}
+      {tab === 'settings' && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            await adminSaveSettings({
+              maxUploadMb: settingMaxUploadMb,
+              maxRetroactiveDays: settingRetroDays,
+              defaultGeofenceRadiusM: settingGeoRadius,
+              defaultRequiredHours: settingDefaultHours,
+            });
+          }}
+          className="bg-white rounded-xl border border-[#E6EAF2] p-6 max-w-2xl space-y-4"
+        >
+          <h2 className="text-base font-semibold text-[#172033] flex items-center gap-2">
+            <Settings size={18} className="text-[#2563EB]" /> ตั้งค่ากลางระบบ Smart Internship
+          </h2>
+          <div className="grid sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">ขนาดไฟล์อัปโหลดสูงสุด (MB)</label>
+              <input type="number" min={1} max={5} value={settingMaxUploadMb} onChange={(e) => setSettingMaxUploadMb(Number(e.target.value))} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+              <p className="text-[11px] text-[#7A869A] mt-0.5">นโยบายความปลอดภัย Private Bucket จำกัดไม่เกิน 5 MB</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">ขอแก้เวลาย้อนหลังได้สูงสุด (วัน)</label>
+              <input type="number" min={1} max={3} value={settingRetroDays} onChange={(e) => setSettingRetroDays(Number(e.target.value))} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">รัศมี GPS มาตรฐาน (เมตร)</label>
+              <input type="number" min={50} max={2000} value={settingGeoRadius} onChange={(e) => setSettingGeoRadius(Number(e.target.value))} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#172033] mb-1">ชั่วโมงฝึกงานเกณฑ์มาตรฐาน (ชม.)</label>
+              <input type="number" min={100} max={1000} value={settingDefaultHours} onChange={(e) => setSettingDefaultHours(Number(e.target.value))} className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] tabular-nums" />
+            </div>
+          </div>
+          <button type="submit" className="px-5 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer">
+            บันทึกการตั้งค่ากลาง
+          </button>
+        </form>
+      )}
+
+      {/* AUDIT LOG */}
+      {tab === 'audit' && (
+        <div className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
+          <div className="divide-y divide-[#E6EAF2]">
+            {auditLogs.length === 0 ? (
+              <p className="py-10 text-center text-xs text-[#7A869A]">ยังไม่มีประวัติ Audit Log ในระบบ</p>
+            ) : (
+              auditLogs.map((a) => (
+                <div key={a.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-medium text-[#172033]">{a.summary}</p>
+                    <p className="text-xs text-[#7A869A] font-mono">
+                      {a.tableName} · {a.action} · โดย {a.actorName}
+                    </p>
+                  </div>
+                  <span className="text-xs text-[#5B677D] whitespace-nowrap">{formatThaiDate(a.createdAt)}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,2043 @@
+import React, { createContext, useContext, useState, useCallback, useMemo, useEffect } from 'react';
+import type {
+  AccountStatus,
+  Announcement,
+  AttendanceCorrection,
+  AttendanceRecord,
+  AuditLogItem,
+  ChatMessage,
+  ChatRoom,
+  CompanyBranch,
+  ConfidentialReport,
+  DailyLog,
+  DepartmentName,
+  DocumentChecklistItem,
+  EvaluationCriterion,
+  EvaluationRecord,
+  InternshipRound,
+  LeaveRequest,
+  MatchHistoryItem,
+  MatchInviteCode,
+  MatchRequest,
+  MatchType,
+  MentorMatch,
+  NotificationItem,
+  Profile,
+  ReviewStatus,
+  ShiftType,
+  StudyLevel,
+  SupervisionItem,
+  TaskAssignment,
+  TaskItem,
+  TeacherMatch,
+  ToastMessage,
+  UserRole,
+} from '../types';
+import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+
+interface RegisterPayload {
+  email: string;
+  password: string;
+  fullName: string;
+  phone: string;
+  role: UserRole;
+  department?: DepartmentName;
+  studyLevel?: StudyLevel;
+  studentCode?: string;
+}
+
+export interface StudyGroupItem {
+  id: string;
+  department: DepartmentName;
+  level: StudyLevel;
+  roomCode: string;
+  year: string;
+}
+
+export interface CentralSettings {
+  maxUploadMb: number;
+  maxRetroactiveDays: number;
+  defaultGeofenceRadiusM: number;
+  defaultRequiredHours: number;
+}
+
+interface AppContextValue {
+  isSupabaseReady: boolean;
+  isLoadingData: boolean;
+  dbSchemaReady: boolean | null;
+  dbError: string | null;
+  hasSuperAdmin: boolean | null;
+  isAuthenticated: boolean;
+  isRecoveryMode: boolean;
+  currentUser: Profile | null;
+  profiles: Profile[];
+  branches: CompanyBranch[];
+  rounds: InternshipRound[];
+  studyGroups: StudyGroupItem[];
+  centralSettings: CentralSettings;
+  activeRound: InternshipRound | null;
+  teacherMatches: TeacherMatch[];
+  mentorMatches: MentorMatch[];
+  matchRequests: MatchRequest[];
+  inviteCodes: MatchInviteCode[];
+  matchHistory: MatchHistoryItem[];
+  attendance: AttendanceRecord[];
+  corrections: AttendanceCorrection[];
+  dailyLogs: DailyLog[];
+  tasks: TaskItem[];
+  taskAssignments: TaskAssignment[];
+  leaves: LeaveRequest[];
+  evalCriteria: EvaluationCriterion[];
+  evaluations: EvaluationRecord[];
+  notifications: NotificationItem[];
+  chatRooms: ChatRoom[];
+  chatMessages: ChatMessage[];
+  announcements: Announcement[];
+  confidentialReports: ConfidentialReport[];
+  supervisions: SupervisionItem[];
+  checklist: DocumentChecklistItem[];
+  auditLogs: AuditLogItem[];
+  toasts: ToastMessage[];
+
+  // Helpers
+  toast: (type: ToastMessage['type'], title: string, description?: string) => void;
+  dismissToast: (id: string) => void;
+  refreshAllData: () => Promise<void>;
+  getProfileById: (id?: string) => Profile | undefined;
+  getBranchById: (id?: string) => CompanyBranch | undefined;
+  getActiveMentorMatch: (studentId: string) => MentorMatch | undefined;
+  getActiveTeacherMatch: (studentId: string) => TeacherMatch | undefined;
+  getAccumulatedHours: (studentId: string) => number;
+  unreadNotificationCount: number;
+
+  // Auth & Profile
+  login: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  register: (payload: RegisterPayload) => Promise<{ ok: boolean; error?: string; isFirstSuperAdmin?: boolean }>;
+  logout: () => Promise<void>;
+  resendVerificationEmail: (email: string) => Promise<void>;
+  updateCurrentProfile: (updates: Partial<Profile>) => Promise<void>;
+  clearRecoveryMode: () => void;
+
+  // Admin
+  adminUpdateUserStatus: (userIds: string[], status: AccountStatus, note?: string) => Promise<void>;
+  adminAddBranch: (branch: Omit<CompanyBranch, 'id' | 'companyId'>) => Promise<void>;
+  adminAddRound: (round: Omit<InternshipRound, 'id' | 'isClosed'>) => Promise<void>;
+  adminCloseRound: (roundId: string) => Promise<void>;
+  adminAddStudyGroup: (group: Omit<StudyGroupItem, 'id'>) => Promise<void>;
+  adminSaveSettings: (settings: CentralSettings) => Promise<void>;
+  adminAddCriterion: (criterion: Omit<EvaluationCriterion, 'id'>) => Promise<void>;
+  adminToggleCriterion: (id: string) => Promise<void>;
+  adminTransferMentor: (studentId: string, newMentorId: string, newBranchId: string, reason: string) => Promise<void>;
+  adminReassignTeacher: (studentId: string, newTeacherId: string, reason: string) => Promise<void>;
+  adminImportUsers: (rows: Array<{ email: string; fullName: string; role: UserRole; department?: DepartmentName; studyLevel?: StudyLevel; studentCode?: string }>) => Promise<{ ok: boolean; message: string }>;
+
+  // Independent Matching
+  createMatchRequest: (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => Promise<void>;
+  respondMatchRequest: (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => Promise<void>;
+  createInviteCode: (type: MatchType, branchId?: string) => Promise<MatchInviteCode | null>;
+  redeemInviteCode: (code: string) => Promise<{ ok: boolean; message: string }>;
+  configureMentorSchedule: (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => Promise<void>;
+
+  // Attendance
+  checkInAttendance: (payload: { lat?: number; lng?: number; distanceM?: number; isOffsite: boolean; offsiteReason?: string }) => Promise<void>;
+  checkOutAttendance: (recordId: string, lat?: number, lng?: number) => Promise<void>;
+  submitAttendanceCorrection: (payload: { workDate: string; requestedCheckIn: string; requestedCheckOut: string; reason: string }) => Promise<{ ok: boolean; message: string }>;
+  reviewAttendanceCorrection: (id: string, status: ReviewStatus, mentorNote: string) => Promise<void>;
+
+  // Daily Logs
+  saveDailyLog: (payload: { id?: string; logDate: string; summary: string; skillsLearned: string; problems: string; solutions: string; attachmentNames: string[]; studentSignature?: string; submit: boolean }) => Promise<void>;
+  reviewDailyLog: (logId: string, status: ReviewStatus, feedback: string, mentorSignature?: string) => Promise<void>;
+
+  // Tasks
+  createTask: (payload: { title: string; description: string; priority: TaskItem['priority']; dueAt: string; maxScore: number; assignedStudentIds: string[] }) => Promise<void>;
+  submitTaskVersion: (assignmentId: string, note: string, fileNames: string[]) => Promise<void>;
+  requestTaskExtension: (assignmentId: string, requestedDueAt: string, reason: string) => Promise<void>;
+  reviewTaskSubmission: (assignmentId: string, status: ReviewStatus, score: number, feedback: string) => Promise<void>;
+  reviewTaskExtension: (assignmentId: string, status: ReviewStatus) => Promise<void>;
+
+  // Leave
+  submitLeaveRequest: (payload: { leaveType: 'sick' | 'personal'; durationType: LeaveRequest['durationType']; startDate: string; endDate: string; reason: string; evidenceName?: string }) => Promise<void>;
+  mentorReviewLeave: (leaveId: string, status: ReviewStatus, note: string) => Promise<void>;
+  teacherAcknowledgeLeave: (leaveId: string) => Promise<void>;
+
+  // Evaluation
+  saveEvaluation: (payload: { studentId: string; evaluatorRole: 'mentor' | 'teacher'; scores: Record<string, number>; comments: string; signatureDataUrl?: string; finalize: boolean }) => Promise<void>;
+
+  // Notifications, Chat, Announcements, Confidential
+  markAllNotificationsRead: () => Promise<void>;
+  markNotificationRead: (id: string) => Promise<void>;
+  sendChatMessage: (roomId: string, content: string, fileName?: string, fileType?: string) => Promise<void>;
+  createAnnouncement: (title: string, body: string, targetRoles: UserRole[], isPinned: boolean) => Promise<void>;
+  submitConfidentialReport: (payload: { category: string; subject: string; details: string; isAnonymous: boolean }) => Promise<void>;
+  adminRespondReport: (id: string, status: ConfidentialReport['status'], response: string) => Promise<void>;
+
+  // Checklist
+  toggleChecklistItem: (id: string, fileName?: string) => Promise<void>;
+
+  // Supervision
+  scheduleSupervision: (payload: { studentId: string; mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }) => Promise<void>;
+  respondSupervision: (id: string, status: 'confirmed' | 'reschedule_requested', note?: string) => Promise<void>;
+  recordSupervisionResult: (id: string, summary: string, strengths: string, recommendations: string, evidenceNames: string[]) => Promise<void>;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+const DEFAULT_SETTINGS: CentralSettings = {
+  maxUploadMb: 5,
+  maxRetroactiveDays: 3,
+  defaultGeofenceRadiusM: 250,
+  defaultRequiredHours: 320,
+};
+
+export function AppProvider({ children }: { children: React.ReactNode }) {
+  const isSupabaseReady = isSupabaseConfigured && supabase !== null;
+
+  const [isLoadingData, setIsLoadingData] = useState(false);
+  const [dbSchemaReady, setDbSchemaReady] = useState<boolean | null>(null);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [hasSuperAdmin, setHasSuperAdmin] = useState<boolean | null>(null);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isRecoveryMode, setIsRecoveryMode] = useState(false);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+
+  // Strictly real database state — ZERO fictional/mock defaults
+  const [deptIdToName, setDeptIdToName] = useState<Record<string, DepartmentName>>({});
+  const [deptNameToId, setDeptNameToId] = useState<Record<string, string>>({});
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [branches, setBranches] = useState<CompanyBranch[]>([]);
+  const [rounds, setRounds] = useState<InternshipRound[]>([]);
+  const [studyGroups, setStudyGroups] = useState<StudyGroupItem[]>([]);
+  const [centralSettings, setCentralSettings] = useState<CentralSettings>(DEFAULT_SETTINGS);
+  const [teacherMatches, setTeacherMatches] = useState<TeacherMatch[]>([]);
+  const [mentorMatches, setMentorMatches] = useState<MentorMatch[]>([]);
+  const [matchRequests, setMatchRequests] = useState<MatchRequest[]>([]);
+  const [inviteCodes, setInviteCodes] = useState<MatchInviteCode[]>([]);
+  const [matchHistory, setMatchHistory] = useState<MatchHistoryItem[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [corrections, setCorrections] = useState<AttendanceCorrection[]>([]);
+  const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [taskAssignments, setTaskAssignments] = useState<TaskAssignment[]>([]);
+  const [leaves, setLeaves] = useState<LeaveRequest[]>([]);
+  const [evalCriteria, setEvalCriteria] = useState<EvaluationCriterion[]>([]);
+  const [evaluations, setEvaluations] = useState<EvaluationRecord[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [chatRooms, setChatRooms] = useState<ChatRoom[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [confidentialReports, setConfidentialReports] = useState<ConfidentialReport[]>([]);
+  const [supervisions, setSupervisions] = useState<SupervisionItem[]>([]);
+  const [checklist, setChecklist] = useState<DocumentChecklistItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const toast = useCallback((type: ToastMessage['type'], title: string, description?: string) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev, { id, type, title, description }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const requireClient = useCallback(() => {
+    if (!supabase) {
+      toast('error', 'ยังไม่ได้เชื่อมต่อฐานข้อมูล Supabase', 'กรุณาตั้งค่า VITE_SUPABASE_URL และ VITE_SUPABASE_PUBLISHABLE_KEY ในไฟล์ .env');
+      return null;
+    }
+    return supabase;
+  }, [toast]);
+
+  const checkSuperAdminExists = useCallback(async () => {
+    if (!supabase) return;
+    try {
+      const { data, error } = await supabase.rpc('has_super_admin');
+      if (error) {
+        const msg = error.message || '';
+        const code = error.code || '';
+        if (
+          code === 'PGRST202' ||
+          code === 'PGRST205' ||
+          code === '42883' ||
+          code === '42P01' ||
+          msg.includes('schema cache') ||
+          msg.includes('does not exist')
+        ) {
+          setDbSchemaReady(false);
+          setDbError('ยังไม่พบตารางหรือฟังก์ชันฐานข้อมูลใน Supabase (กรุณารัน SQL Migrations 0001–0004)');
+        } else {
+          setDbError(msg);
+        }
+        return;
+      }
+      setDbSchemaReady(true);
+      setDbError(null);
+      if (typeof data === 'boolean') {
+        setHasSuperAdmin(data);
+      }
+    } catch (err) {
+      setDbError(err instanceof Error ? err.message : 'ไม่สามารถเชื่อมต่อ Supabase ได้');
+    }
+  }, []);
+
+  const resetAllState = useCallback(() => {
+    setProfiles([]);
+    setBranches([]);
+    setRounds([]);
+    setStudyGroups([]);
+    setTeacherMatches([]);
+    setMentorMatches([]);
+    setMatchRequests([]);
+    setInviteCodes([]);
+    setMatchHistory([]);
+    setAttendance([]);
+    setCorrections([]);
+    setDailyLogs([]);
+    setTasks([]);
+    setTaskAssignments([]);
+    setLeaves([]);
+    setEvalCriteria([]);
+    setEvaluations([]);
+    setNotifications([]);
+    setChatRooms([]);
+    setChatMessages([]);
+    setAnnouncements([]);
+    setConfidentialReports([]);
+    setSupervisions([]);
+    setChecklist([]);
+    setAuditLogs([]);
+  }, []);
+
+  const refreshAllData = useCallback(async () => {
+    if (!supabase) return;
+    setIsLoadingData(true);
+    try {
+      const [
+        deptsRes,
+        profRes,
+        compRes,
+        brRes,
+        acadRes,
+        roundsRes,
+        groupsRes,
+        tsmRes,
+        msmRes,
+        mrRes,
+        invRes,
+        mhRes,
+        attRes,
+        corrRes,
+        logsRes,
+        tasksRes,
+        taRes,
+        leavesRes,
+        critRes,
+        evalRes,
+        notifRes,
+        roomsRes,
+        msgsRes,
+        annRes,
+        confRes,
+        supRes,
+        docRes,
+        audRes,
+        setRes,
+      ] = await Promise.all([
+        supabase.from('departments').select('id, name_th'),
+        supabase.from('profiles').select('*').order('created_at', { ascending: false }),
+        supabase.from('companies').select('id, name'),
+        supabase.from('company_branches').select('*').order('created_at', { ascending: false }),
+        supabase.from('academic_years').select('id, year_be, semester'),
+        supabase.from('internship_rounds').select('*').order('start_date', { ascending: false }),
+        supabase.from('study_groups').select('*').order('created_at', { ascending: false }),
+        supabase.from('teacher_student_matches').select('*'),
+        supabase.from('mentor_student_matches').select('*'),
+        supabase.from('match_requests').select('*').order('created_at', { ascending: false }),
+        supabase.from('match_invite_codes').select('*').order('created_at', { ascending: false }),
+        supabase.from('match_history').select('*').order('created_at', { ascending: false }),
+        supabase.from('attendance_records').select('*').order('work_date', { ascending: false }),
+        supabase.from('attendance_corrections').select('*').order('created_at', { ascending: false }),
+        supabase.from('daily_logs').select('*').order('log_date', { ascending: false }),
+        supabase.from('tasks').select('*').order('created_at', { ascending: false }),
+        supabase.from('task_assignments').select('*'),
+        supabase.from('leave_requests').select('*').order('created_at', { ascending: false }),
+        supabase.from('evaluation_criteria').select('*').order('sort_order', { ascending: true }),
+        supabase.from('evaluations').select('*'),
+        supabase.from('notifications').select('*').order('created_at', { ascending: false }),
+        supabase.from('chat_rooms').select('*').order('created_at', { ascending: false }),
+        supabase.from('chat_messages').select('*').order('created_at', { ascending: true }),
+        supabase.from('announcements').select('*').order('published_at', { ascending: false }),
+        supabase.from('confidential_reports').select('*').order('created_at', { ascending: false }),
+        supabase.from('supervisions').select('*').order('scheduled_at', { ascending: false }),
+        supabase.from('document_checklists').select('*').order('doc_code', { ascending: true }),
+        supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(100),
+        supabase.from('system_settings').select('key, value').eq('key', 'general').maybeSingle(),
+      ]);
+
+      const firstSchemaError = [profRes.error, deptsRes.error].find(Boolean);
+      if (firstSchemaError) {
+        const code = firstSchemaError.code || '';
+        const msg = firstSchemaError.message || '';
+        if (
+          code === 'PGRST205' ||
+          code === 'PGRST202' ||
+          code === '42P01' ||
+          msg.includes('schema cache') ||
+          msg.includes('does not exist')
+        ) {
+          setDbSchemaReady(false);
+          setDbError('ยังไม่พบตารางข้อมูลใน Supabase (กรุณารัน SQL Migrations 0001–0004)');
+        } else {
+          setDbError(msg);
+        }
+      } else {
+        setDbSchemaReady(true);
+        setDbError(null);
+      }
+
+      const dMap: Record<string, DepartmentName> = {};
+      const dRev: Record<string, string> = {};
+      (deptsRes.data ?? []).forEach((d: { id: string; name_th: DepartmentName }) => {
+        dMap[d.id] = d.name_th;
+        dRev[d.name_th] = d.id;
+      });
+      setDeptIdToName(dMap);
+      setDeptNameToId(dRev);
+
+      const compNameMap: Record<string, string> = {};
+      (compRes.data ?? []).forEach((c: { id: string; name: string }) => {
+        compNameMap[c.id] = c.name;
+      });
+
+      const acadMap: Record<string, string> = {};
+      (acadRes.data ?? []).forEach((a: { id: string; year_be: number; semester: number }) => {
+        acadMap[a.id] = `${a.semester}/${a.year_be}`;
+      });
+
+      const mappedProfiles: Profile[] = (profRes.data ?? []).map((p: Record<string, unknown>) => ({
+        id: String(p.id),
+        email: String(p.email ?? ''),
+        role: (p.role as UserRole) ?? 'student',
+        isSuperAdmin: Boolean(p.is_super_admin),
+        accountStatus: (p.account_status as AccountStatus) ?? 'incomplete',
+        isVerified: Boolean(p.is_verified),
+        emailVerified: Boolean(p.email_verified_at),
+        profileCompletion: Number(p.profile_completion ?? 0),
+        fullName: String(p.full_name ?? ''),
+        phone: String(p.phone ?? ''),
+        avatarUrl: p.avatar_url ? String(p.avatar_url) : undefined,
+        signatureDataUrl: p.signature_url ? String(p.signature_url) : undefined,
+        lineId: p.line_id ? String(p.line_id) : undefined,
+        studentCode: p.student_code ? String(p.student_code) : undefined,
+        department: p.department_id ? dMap[String(p.department_id)] : undefined,
+        studyLevel: p.study_level as StudyLevel | undefined,
+        studyGroup: p.study_group_id ? String(p.study_group_id) : undefined,
+        emergencyContactName: p.emergency_contact_name ? String(p.emergency_contact_name) : undefined,
+        emergencyContactPhone: p.emergency_contact_phone ? String(p.emergency_contact_phone) : undefined,
+        employeeCode: p.employee_code ? String(p.employee_code) : undefined,
+        academicPosition: p.academic_position ? String(p.academic_position) : undefined,
+        companyBranchId: p.company_branch_id ? String(p.company_branch_id) : undefined,
+        jobTitle: p.job_title ? String(p.job_title) : undefined,
+        adminReviewNote: p.admin_review_note ? String(p.admin_review_note) : undefined,
+        createdAt: String(p.created_at ?? new Date().toISOString()),
+      }));
+      setProfiles(mappedProfiles);
+
+      const pName = (id?: unknown) =>
+        mappedProfiles.find((u) => u.id === String(id ?? ''))?.fullName ?? '';
+
+      setBranches(
+        (brRes.data ?? []).map((b: Record<string, unknown>) => ({
+          id: String(b.id),
+          companyId: String(b.company_id),
+          companyName: compNameMap[String(b.company_id)] ?? '',
+          branchName: String(b.branch_name ?? ''),
+          address: String(b.address ?? ''),
+          province: String(b.province ?? 'กรุงเทพมหานคร'),
+          latitude: Number(b.latitude ?? 0),
+          longitude: Number(b.longitude ?? 0),
+          geofenceRadiusM: Number(b.geofence_radius_m ?? 250),
+          phone: String(b.phone ?? ''),
+        }))
+      );
+
+      setRounds(
+        (roundsRes.data ?? []).map((r: Record<string, unknown>) => ({
+          id: String(r.id),
+          name: String(r.name),
+          academicYear: acadMap[String(r.academic_year_id)] ?? '',
+          startDate: String(r.start_date),
+          endDate: String(r.end_date),
+          requiredHours: Number(r.required_hours ?? 320),
+          isClosed: Boolean(r.is_closed),
+        }))
+      );
+
+      setStudyGroups(
+        (groupsRes.data ?? []).map((g: Record<string, unknown>) => ({
+          id: String(g.id),
+          department: dMap[String(g.department_id)] ?? 'เทคโนโลยีธุรกิจดิจิทัล',
+          level: g.level as StudyLevel,
+          roomCode: String(g.room_code),
+          year: acadMap[String(g.academic_year_id)] ?? '',
+        }))
+      );
+
+      setTeacherMatches(
+        (tsmRes.data ?? []).map((m: Record<string, unknown>) => ({
+          id: String(m.id),
+          teacherId: String(m.teacher_id),
+          studentId: String(m.student_id),
+          roundId: String(m.round_id),
+          status: m.status as TeacherMatch['status'],
+          startedAt: String(m.started_at),
+          endedAt: m.ended_at ? String(m.ended_at) : undefined,
+          endReason: m.end_reason ? String(m.end_reason) : undefined,
+        }))
+      );
+
+      setMentorMatches(
+        (msmRes.data ?? []).map((m: Record<string, unknown>) => ({
+          id: String(m.id),
+          mentorId: String(m.mentor_id),
+          studentId: String(m.student_id),
+          companyBranchId: String(m.company_branch_id),
+          roundId: String(m.round_id),
+          status: m.status as MentorMatch['status'],
+          shiftType: (m.shift_type as ShiftType) ?? 'normal',
+          workStartTime: String(m.work_start_time ?? '08:30').slice(0, 5),
+          workEndTime: String(m.work_end_time ?? '17:30').slice(0, 5),
+          breakMinutes: Number(m.break_minutes ?? 60),
+          holidayDays: Array.isArray(m.holiday_days) ? (m.holiday_days as number[]) : [],
+          isScheduleConfigured: Boolean(m.is_schedule_configured),
+          startedAt: String(m.started_at),
+          endedAt: m.ended_at ? String(m.ended_at) : undefined,
+          endReason: m.end_reason ? String(m.end_reason) : undefined,
+        }))
+      );
+
+      setMatchRequests(
+        (mrRes.data ?? []).map((r: Record<string, unknown>) => ({
+          id: String(r.id),
+          matchType: r.match_type as MatchType,
+          requesterId: String(r.requester_id),
+          targetId: String(r.target_id),
+          studentId: String(r.student_id),
+          companyBranchId: r.company_branch_id ? String(r.company_branch_id) : undefined,
+          roundId: String(r.round_id),
+          status: r.status as MatchRequest['status'],
+          message: String(r.message ?? ''),
+          responseNote: r.response_note ? String(r.response_note) : undefined,
+          createdAt: String(r.created_at),
+        }))
+      );
+
+      setInviteCodes(
+        (invRes.data ?? []).map((i: Record<string, unknown>) => ({
+          id: String(i.id),
+          code: String(i.code),
+          matchType: i.match_type as MatchType,
+          ownerId: String(i.owner_id),
+          companyBranchId: i.company_branch_id ? String(i.company_branch_id) : undefined,
+          roundId: String(i.round_id),
+          expiresAt: String(i.expires_at),
+          usedCount: Number(i.used_count ?? 0),
+          maxUses: Number(i.max_uses ?? 20),
+          isActive: Boolean(i.is_active),
+        }))
+      );
+
+      setMatchHistory(
+        (mhRes.data ?? []).map((h: Record<string, unknown>) => ({
+          id: String(h.id),
+          matchType: h.match_type as MatchType,
+          studentId: String(h.student_id),
+          partnerName: pName(h.partner_id),
+          action: h.action as MatchHistoryItem['action'],
+          note: String(h.note ?? ''),
+          actorName: pName(h.actor_id),
+          createdAt: String(h.created_at),
+        }))
+      );
+
+      setAttendance(
+        (attRes.data ?? []).map((a: Record<string, unknown>) => ({
+          id: String(a.id),
+          studentId: String(a.student_id),
+          mentorMatchId: String(a.mentor_match_id),
+          roundId: String(a.round_id),
+          workDate: String(a.work_date),
+          shiftType: (a.shift_type as ShiftType) ?? 'normal',
+          checkInAt: a.check_in_at ? String(a.check_in_at) : undefined,
+          checkOutAt: a.check_out_at ? String(a.check_out_at) : undefined,
+          checkInLat: a.check_in_lat !== null ? Number(a.check_in_lat) : undefined,
+          checkInLng: a.check_in_lng !== null ? Number(a.check_in_lng) : undefined,
+          distanceM: a.check_in_distance_m !== null ? Number(a.check_in_distance_m) : undefined,
+          isOffsite: Boolean(a.is_offsite),
+          offsiteReason: a.offsite_reason ? String(a.offsite_reason) : undefined,
+          breakMinutes: Number(a.break_minutes ?? 60),
+          netHours: Number(a.net_hours ?? 0),
+          status: (a.status as AttendanceRecord['status']) ?? 'present',
+          mentorNote: a.mentor_note ? String(a.mentor_note) : undefined,
+        }))
+      );
+
+      setCorrections(
+        (corrRes.data ?? []).map((c: Record<string, unknown>) => ({
+          id: String(c.id),
+          studentId: String(c.student_id),
+          mentorId: String(c.mentor_id),
+          workDate: String(c.work_date),
+          requestedCheckIn: String(c.requested_check_in),
+          requestedCheckOut: String(c.requested_check_out),
+          reason: String(c.reason ?? ''),
+          status: (c.status as ReviewStatus) ?? 'submitted',
+          mentorNote: c.mentor_note ? String(c.mentor_note) : undefined,
+          createdAt: String(c.created_at),
+        }))
+      );
+
+      setDailyLogs(
+        (logsRes.data ?? []).map((l: Record<string, unknown>) => ({
+          id: String(l.id),
+          studentId: String(l.student_id),
+          mentorId: l.mentor_id ? String(l.mentor_id) : undefined,
+          roundId: String(l.round_id),
+          logDate: String(l.log_date),
+          summary: String(l.summary ?? ''),
+          skillsLearned: String(l.skills_learned ?? ''),
+          problems: String(l.problems ?? ''),
+          solutions: String(l.solutions ?? ''),
+          attachmentNames: Array.isArray(l.attachments) ? (l.attachments as string[]) : [],
+          studentSignature: l.student_signature_url ? String(l.student_signature_url) : undefined,
+          mentorSignature: l.mentor_signature_url ? String(l.mentor_signature_url) : undefined,
+          status: (l.status as ReviewStatus) ?? 'draft',
+          mentorFeedback: l.mentor_feedback ? String(l.mentor_feedback) : undefined,
+          revisionNumber: Number(l.revision_number ?? 1),
+          revisions: [],
+          updatedAt: String(l.updated_at),
+        }))
+      );
+
+      setTasks(
+        (tasksRes.data ?? []).map((t: Record<string, unknown>) => ({
+          id: String(t.id),
+          mentorId: String(t.mentor_id),
+          roundId: String(t.round_id),
+          title: String(t.title),
+          description: String(t.description ?? ''),
+          priority: (t.priority as TaskItem['priority']) ?? 'medium',
+          dueAt: String(t.due_at),
+          maxScore: Number(t.max_score ?? 10),
+          assignedStudentIds: [],
+          createdAt: String(t.created_at),
+        }))
+      );
+
+      setTaskAssignments(
+        (taRes.data ?? []).map((ta: Record<string, unknown>) => ({
+          id: String(ta.id),
+          taskId: String(ta.task_id),
+          studentId: String(ta.student_id),
+          status: (ta.status as TaskAssignment['status']) ?? 'assigned',
+          extendedDueAt: ta.extended_due_at ? String(ta.extended_due_at) : undefined,
+          latestScore: ta.latest_score !== null ? Number(ta.latest_score) : undefined,
+          versions: [],
+        }))
+      );
+
+      setLeaves(
+        (leavesRes.data ?? []).map((lv: Record<string, unknown>) => ({
+          id: String(lv.id),
+          studentId: String(lv.student_id),
+          mentorId: lv.mentor_id ? String(lv.mentor_id) : undefined,
+          teacherId: lv.teacher_id ? String(lv.teacher_id) : undefined,
+          roundId: String(lv.round_id),
+          leaveType: (lv.leave_type as 'sick' | 'personal') ?? 'sick',
+          durationType: (lv.duration_type as LeaveRequest['durationType']) ?? 'full_day',
+          startDate: String(lv.start_date),
+          endDate: String(lv.end_date),
+          reason: String(lv.reason ?? ''),
+          evidenceName: lv.evidence_path ? String(lv.evidence_path) : undefined,
+          mentorStatus: (lv.mentor_status as ReviewStatus) ?? 'submitted',
+          mentorNote: lv.mentor_note ? String(lv.mentor_note) : undefined,
+          teacherAcknowledged: Boolean(lv.teacher_acknowledged),
+          createdAt: String(lv.created_at),
+        }))
+      );
+
+      setEvalCriteria(
+        (critRes.data ?? []).map((c: Record<string, unknown>) => ({
+          id: String(c.id),
+          evaluatorRole: (c.evaluator_role as 'mentor' | 'teacher') ?? 'mentor',
+          category: String(c.category),
+          title: String(c.title),
+          maxScore: Number(c.max_score ?? 10),
+          isActive: Boolean(c.is_active),
+        }))
+      );
+
+      setEvaluations(
+        (evalRes.data ?? []).map((e: Record<string, unknown>) => ({
+          id: String(e.id),
+          studentId: String(e.student_id),
+          evaluatorId: String(e.evaluator_id),
+          evaluatorRole: (e.evaluator_role as 'mentor' | 'teacher') ?? 'mentor',
+          roundId: String(e.round_id),
+          scores: {},
+          totalScore: Number(e.total_score ?? 0),
+          maxPossibleScore: Number(e.max_possible_score ?? 100),
+          percentage: Number(e.percentage ?? 0),
+          resultLabel: String(e.result_label ?? ''),
+          comments: String(e.comments ?? ''),
+          signatureDataUrl: e.signature_url ? String(e.signature_url) : undefined,
+          isFinalized: Boolean(e.is_finalized),
+          updatedAt: String(e.updated_at),
+        }))
+      );
+
+      setNotifications(
+        (notifRes.data ?? []).map((n: Record<string, unknown>) => ({
+          id: String(n.id),
+          userId: String(n.user_id),
+          title: String(n.title),
+          body: String(n.body),
+          category: (n.category as NotificationItem['category']) ?? 'system',
+          isRead: Boolean(n.is_read),
+          createdAt: String(n.created_at),
+          linkPath: n.link_path ? String(n.link_path) : undefined,
+        }))
+      );
+
+      setChatRooms(
+        (roomsRes.data ?? []).map((r: Record<string, unknown>) => ({
+          id: String(r.id),
+          title: String(r.title),
+          studentId: String(r.student_id),
+          mentorId: r.mentor_id ? String(r.mentor_id) : undefined,
+          teacherId: r.teacher_id ? String(r.teacher_id) : undefined,
+          roomType: (r.room_type as ChatRoom['roomType']) ?? 'group',
+        }))
+      );
+
+      setChatMessages(
+        (msgsRes.data ?? []).map((m: Record<string, unknown>) => {
+          const sender = mappedProfiles.find((u) => u.id === String(m.sender_id));
+          return {
+            id: String(m.id),
+            roomId: String(m.room_id),
+            senderId: String(m.sender_id),
+            senderName: sender?.fullName ?? '',
+            senderRole: sender?.role ?? 'student',
+            content: String(m.content ?? ''),
+            fileName: m.file_name ? String(m.file_name) : undefined,
+            fileType: m.file_type ? String(m.file_type) : undefined,
+            createdAt: String(m.created_at),
+          };
+        })
+      );
+
+      setAnnouncements(
+        (annRes.data ?? []).map((a: Record<string, unknown>) => ({
+          id: String(a.id),
+          title: String(a.title),
+          body: String(a.body),
+          authorName: pName(a.author_id) || 'ผู้ดูแลระบบ',
+          targetRoles: (a.target_roles as UserRole[]) ?? ['student', 'mentor', 'teacher', 'admin'],
+          isPinned: Boolean(a.is_pinned),
+          publishedAt: String(a.published_at),
+        }))
+      );
+
+      setConfidentialReports(
+        (confRes.data ?? []).map((r: Record<string, unknown>) => ({
+          id: String(r.id),
+          reporterId: String(r.reporter_id),
+          reporterName: r.is_anonymous ? 'ไม่เปิดเผยตัวตน' : pName(r.reporter_id),
+          category: String(r.category),
+          subject: String(r.subject),
+          details: String(r.details),
+          isAnonymous: Boolean(r.is_anonymous),
+          status: (r.status as ConfidentialReport['status']) ?? 'open',
+          adminResponse: r.admin_response ? String(r.admin_response) : undefined,
+          createdAt: String(r.created_at),
+        }))
+      );
+
+      setSupervisions(
+        (supRes.data ?? []).map((s: Record<string, unknown>) => ({
+          id: String(s.id),
+          teacherId: String(s.teacher_id),
+          studentId: String(s.student_id),
+          mentorId: s.mentor_id ? String(s.mentor_id) : undefined,
+          roundId: String(s.round_id),
+          visitNumber: Number(s.visit_number ?? 1),
+          mode: (s.mode as 'onsite' | 'online') ?? 'onsite',
+          scheduledAt: String(s.scheduled_at),
+          locationOrLink: String(s.location_or_link ?? ''),
+          studentStatus: (s.student_status as SupervisionItem['studentStatus']) ?? 'pending',
+          rescheduleNote: s.reschedule_note ? String(s.reschedule_note) : undefined,
+          mentorNotified: Boolean(s.mentor_notified_at),
+          summary: s.summary ? String(s.summary) : undefined,
+          strengths: s.strengths ? String(s.strengths) : undefined,
+          recommendations: s.recommendations ? String(s.recommendations) : undefined,
+          evidenceNames: Array.isArray(s.evidence_files) ? (s.evidence_files as string[]) : [],
+          completedAt: s.completed_at ? String(s.completed_at) : undefined,
+        }))
+      );
+
+      setChecklist(
+        (docRes.data ?? []).map((d: Record<string, unknown>) => ({
+          id: String(d.id),
+          studentId: String(d.student_id),
+          docCode: String(d.doc_code),
+          docTitle: String(d.doc_title),
+          isRequired: Boolean(d.is_required),
+          isCompleted: Boolean(d.is_completed),
+          fileName: d.file_path ? String(d.file_path) : undefined,
+          updatedAt: String(d.updated_at),
+        }))
+      );
+
+      setAuditLogs(
+        (audRes.data ?? []).map((a: Record<string, unknown>) => ({
+          id: String(a.id),
+          actorName: pName(a.actor_id) || 'ระบบ',
+          action: String(a.action),
+          tableName: String(a.table_name),
+          summary: `${a.action} (${a.table_name})`,
+          createdAt: String(a.created_at),
+        }))
+      );
+
+      if (setRes.data?.value && typeof setRes.data.value === 'object') {
+        const v = setRes.data.value as Record<string, unknown>;
+        setCentralSettings({
+          maxUploadMb: Number(v.max_upload_mb ?? 5),
+          maxRetroactiveDays: Number(v.max_retroactive_days ?? 3),
+          defaultGeofenceRadiusM: Number(v.default_geofence_radius_m ?? 250),
+          defaultRequiredHours: Number(v.default_required_hours ?? 320),
+        });
+      }
+    } finally {
+      setIsLoadingData(false);
+    }
+  }, []);
+
+  // Boot Supabase session & auth state listener
+  useEffect(() => {
+    if (!supabase) return;
+    checkSuperAdminExists();
+    supabase.auth.getSession().then(({ data }) => {
+      if (data.session?.user) {
+        setCurrentUserId(data.session.user.id);
+        setIsAuthenticated(true);
+        refreshAllData();
+      }
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsRecoveryMode(true);
+      }
+      if (session?.user) {
+        setCurrentUserId(session.user.id);
+        setIsAuthenticated(true);
+        refreshAllData();
+      } else {
+        setCurrentUserId(null);
+        setIsAuthenticated(false);
+        resetAllState();
+      }
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [checkSuperAdminExists, refreshAllData, resetAllState]);
+
+  // Realtime subscriptions for notifications & chat messages
+  useEffect(() => {
+    const client = supabase;
+    if (!client || !isAuthenticated) return;
+    const channel = client
+      .channel('smart-internship-live')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, () => {
+        refreshAllData();
+      })
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
+  }, [isAuthenticated, refreshAllData]);
+
+  const activeRound = useMemo(() => rounds.find((r) => !r.isClosed) ?? rounds[0] ?? null, [rounds]);
+  const currentUser = useMemo(
+    () => (isAuthenticated && currentUserId ? profiles.find((p) => p.id === currentUserId) ?? null : null),
+    [isAuthenticated, profiles, currentUserId]
+  );
+
+  const getProfileById = useCallback((id?: string) => profiles.find((p) => p.id === id), [profiles]);
+  const getBranchById = useCallback((id?: string) => branches.find((b) => b.id === id), [branches]);
+
+  const getActiveMentorMatch = useCallback(
+    (studentId: string) =>
+      mentorMatches.find(
+        (m) => m.studentId === studentId && (!activeRound || m.roundId === activeRound.id) && m.status === 'accepted'
+      ),
+    [mentorMatches, activeRound]
+  );
+
+  const getActiveTeacherMatch = useCallback(
+    (studentId: string) =>
+      teacherMatches.find(
+        (m) => m.studentId === studentId && (!activeRound || m.roundId === activeRound.id) && m.status === 'accepted'
+      ),
+    [teacherMatches, activeRound]
+  );
+
+  const getAccumulatedHours = useCallback(
+    (studentId: string) => {
+      const recorded = attendance
+        .filter((a) => a.studentId === studentId && (!activeRound || a.roundId === activeRound.id))
+        .reduce((sum, a) => sum + (a.netHours || 0), 0);
+      return Number(recorded.toFixed(2));
+    },
+    [attendance, activeRound]
+  );
+
+  const unreadNotificationCount = useMemo(() => {
+    if (!currentUser) return 0;
+    return notifications.filter((n) => !n.isRead && n.userId === currentUser.id).length;
+  }, [notifications, currentUser]);
+
+  // --- Auth Actions ---
+  const login = useCallback(
+    async (email: string, password: string) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้ตั้งค่าการเชื่อมต่อ Supabase' };
+      const { error } = await client.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) return { ok: false, error: error.message };
+      toast('success', 'เข้าสู่ระบบสำเร็จ');
+      return { ok: true };
+    },
+    [requireClient, toast]
+  );
+
+  const register = useCallback(
+    async (payload: RegisterPayload) => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้ตั้งค่าการเชื่อมต่อ Supabase' };
+
+      const { data: existsAdmin } = await client.rpc('has_super_admin');
+      const isFirst = existsAdmin === false;
+
+      // Never allow sending role=admin from client after first user (DB trigger enforces this too)
+      const safeRole = isFirst ? 'admin' : payload.role === 'admin' ? 'student' : payload.role;
+
+      const { error } = await client.auth.signUp({
+        email: payload.email.trim(),
+        password: payload.password,
+        options: {
+          emailRedirectTo: window.location.origin,
+          data: {
+            full_name: payload.fullName.trim(),
+            phone: payload.phone.trim(),
+            role: safeRole,
+            department: payload.department,
+            study_level: payload.studyLevel,
+            student_code: payload.studentCode,
+          },
+        },
+      });
+      if (error) return { ok: false, error: error.message };
+      toast(
+        'success',
+        'สมัครสมาชิกสำเร็จ — กรุณายืนยันอีเมล',
+        isFirst
+          ? 'บัญชีแรกของคุณจะได้รับสิทธิ์ผู้ดูแลระบบสูงสุด (Super Admin) ทันทีหลังยืนยันอีเมล'
+          : 'ตรวจสอบกล่องจดหมายเพื่อยืนยันอีเมลก่อนเข้าใช้งาน'
+      );
+      await checkSuperAdminExists();
+      return { ok: true, isFirstSuperAdmin: isFirst };
+    },
+    [checkSuperAdminExists, requireClient, toast]
+  );
+
+  const logout = useCallback(async () => {
+    if (supabase) await supabase.auth.signOut();
+    setIsAuthenticated(false);
+    setCurrentUserId(null);
+    resetAllState();
+    toast('info', 'ออกจากระบบแล้ว');
+  }, [resetAllState, toast]);
+
+  const resendVerificationEmail = useCallback(
+    async (email: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client.auth.resend({ type: 'signup', email });
+      if (error) toast('error', 'ส่งอีเมลยืนยันไม่สำเร็จ', error.message);
+      else toast('success', 'ส่งอีเมลยืนยันอีกครั้งแล้ว');
+    },
+    [requireClient, toast]
+  );
+
+  const clearRecoveryMode = useCallback(() => setIsRecoveryMode(false), []);
+
+  const updateCurrentProfile = useCallback(
+    async (updates: Partial<Profile>) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const merged = { ...currentUser, ...updates };
+      const completion = calculateProfileCompletion(merged);
+      const nextStatus: AccountStatus =
+        completion === 100 &&
+        currentUser.emailVerified &&
+        (currentUser.accountStatus === 'incomplete' || currentUser.accountStatus === 'revision_requested')
+          ? 'pending_approval'
+          : currentUser.accountStatus;
+
+      const { error } = await client
+        .from('profiles')
+        .update({
+          full_name: merged.fullName,
+          phone: merged.phone,
+          line_id: merged.lineId ?? null,
+          student_code: merged.studentCode ?? null,
+          department_id: merged.department ? deptNameToId[merged.department] ?? null : null,
+          study_level: merged.studyLevel ?? null,
+          emergency_contact_name: merged.emergencyContactName ?? null,
+          emergency_contact_phone: merged.emergencyContactPhone ?? null,
+          employee_code: merged.employeeCode ?? null,
+          academic_position: merged.academicPosition ?? null,
+          company_branch_id: merged.companyBranchId ?? null,
+          job_title: merged.jobTitle ?? null,
+          signature_url: merged.signatureDataUrl ?? null,
+          profile_completion: completion,
+          account_status: nextStatus,
+        })
+        .eq('id', currentUser.id);
+
+      if (error) {
+        toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', error.message);
+        return;
+      }
+      await refreshAllData();
+      toast('success', 'บันทึกข้อมูลโปรไฟล์เรียบร้อย');
+    },
+    [currentUser, deptNameToId, refreshAllData, requireClient, toast]
+  );
+
+  // --- Admin ---
+  const adminUpdateUserStatus = useCallback(
+    async (userIds: string[], status: AccountStatus, note?: string) => {
+      const client = requireClient();
+      if (!client || !currentUser || currentUser.role !== 'admin') return;
+      const { error } = await client
+        .from('profiles')
+        .update({
+          account_status: status,
+          is_verified: status === 'approved',
+          verified_at: status === 'approved' ? new Date().toISOString() : null,
+          verified_by: currentUser.id,
+          admin_review_note: note ?? null,
+        })
+        .in('id', userIds);
+      if (error) toast('error', 'อัปเดตสถานะไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', `อัปเดตสถานะ ${userIds.length} บัญชีแล้ว`);
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const adminAddBranch = useCallback(
+    async (branch: Omit<CompanyBranch, 'id' | 'companyId'>) => {
+      const client = requireClient();
+      if (!client) return;
+      const { data: comp, error: cErr } = await client
+        .from('companies')
+        .upsert({ name: branch.companyName }, { onConflict: 'name' })
+        .select('id')
+        .single();
+      if (cErr || !comp) {
+        toast('error', 'เพิ่มสถานประกอบการไม่สำเร็จ', cErr?.message);
+        return;
+      }
+      const { error } = await client.from('company_branches').insert({
+        company_id: comp.id,
+        branch_name: branch.branchName,
+        address: branch.address,
+        province: branch.province,
+        latitude: branch.latitude || null,
+        longitude: branch.longitude || null,
+        geofence_radius_m: branch.geofenceRadiusM,
+        phone: branch.phone,
+      });
+      if (error) toast('error', 'เพิ่มสาขาไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'เพิ่มสถานประกอบการ/สาขาเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const adminAddRound = useCallback(
+    async (round: Omit<InternshipRound, 'id' | 'isClosed'>) => {
+      const client = requireClient();
+      if (!client) return;
+      const yearNum = Number(round.academicYear) || new Date().getFullYear() + 543;
+      const { data: acad, error: aErr } = await client
+        .from('academic_years')
+        .upsert({ year_be: yearNum, semester: 1, is_current: true }, { onConflict: 'year_be' })
+        .select('id')
+        .single();
+      if (aErr || !acad) {
+        toast('error', 'เพิ่มปีการศึกษาไม่สำเร็จ', aErr?.message);
+        return;
+      }
+      const { error } = await client.from('internship_rounds').insert({
+        name: round.name,
+        academic_year_id: acad.id,
+        start_date: round.startDate,
+        end_date: round.endDate,
+        required_hours: round.requiredHours,
+      });
+      if (error) toast('error', 'เปิดรอบฝึกงานไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'เปิดรอบการฝึกงานเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const adminCloseRound = useCallback(
+    async (roundId: string) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { error } = await client
+        .from('internship_rounds')
+        .update({ is_closed: true, closed_at: new Date().toISOString(), closed_by: currentUser.id })
+        .eq('id', roundId);
+      if (error) toast('error', 'ปิดรอบไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('warning', 'ปิดรอบฝึกงานเรียบร้อยแล้ว');
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const adminAddStudyGroup = useCallback(
+    async (group: Omit<StudyGroupItem, 'id'>) => {
+      const client = requireClient();
+      if (!client) return;
+      const deptId = deptNameToId[group.department];
+      if (!deptId) {
+        toast('error', 'ไม่พบข้อมูลสาขาวิชาในฐานข้อมูล');
+        return;
+      }
+      const { error } = await client.from('study_groups').insert({
+        department_id: deptId,
+        level: group.level,
+        room_code: group.roomCode,
+      });
+      if (error) toast('error', 'เพิ่มกลุ่มเรียนไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'เพิ่มกลุ่มเรียนเรียบร้อย');
+      }
+    },
+    [deptNameToId, refreshAllData, requireClient, toast]
+  );
+
+  const adminSaveSettings = useCallback(
+    async (settings: CentralSettings) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { error } = await client.from('system_settings').upsert({
+        key: 'general',
+        value: {
+          max_upload_mb: settings.maxUploadMb,
+          max_retroactive_days: settings.maxRetroactiveDays,
+          default_geofence_radius_m: settings.defaultGeofenceRadiusM,
+          default_required_hours: settings.defaultRequiredHours,
+        },
+        updated_by: currentUser.id,
+      });
+      if (error) toast('error', 'บันทึกตั้งค่าไม่สำเร็จ', error.message);
+      else {
+        setCentralSettings(settings);
+        toast('success', 'บันทึกการตั้งค่ากลางเรียบร้อย');
+      }
+    },
+    [currentUser, requireClient, toast]
+  );
+
+  const adminAddCriterion = useCallback(
+    async (criterion: Omit<EvaluationCriterion, 'id'>) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client.from('evaluation_criteria').insert({
+        evaluator_role: criterion.evaluatorRole,
+        category: criterion.category,
+        title: criterion.title,
+        max_score: criterion.maxScore,
+        is_active: criterion.isActive,
+      });
+      if (error) toast('error', 'เพิ่มเกณฑ์ประเมินไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'เพิ่มเกณฑ์ประเมินเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const adminToggleCriterion = useCallback(
+    async (id: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const curr = evalCriteria.find((c) => c.id === id);
+      if (!curr) return;
+      const { error } = await client
+        .from('evaluation_criteria')
+        .update({ is_active: !curr.isActive })
+        .eq('id', id);
+      if (error) toast('error', 'แก้ไขสถานะเกณฑ์ไม่สำเร็จ', error.message);
+      else await refreshAllData();
+    },
+    [evalCriteria, refreshAllData, requireClient, toast]
+  );
+
+  const adminTransferMentor = useCallback(
+    async (studentId: string, newMentorId: string, newBranchId: string, reason: string) => {
+      const client = requireClient();
+      if (!client || !activeRound) return;
+      await client
+        .from('mentor_student_matches')
+        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason })
+        .eq('student_id', studentId)
+        .eq('round_id', activeRound.id)
+        .eq('status', 'accepted');
+      const { error } = await client.from('mentor_student_matches').insert({
+        student_id: studentId,
+        mentor_id: newMentorId,
+        company_branch_id: newBranchId,
+        round_id: activeRound.id,
+        status: 'accepted',
+      });
+      if (error) toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ย้ายสถานประกอบการ/พี่เลี้ยงสำเร็จ', 'ข้อมูลชั่วโมงเดิมและครูนิเทศยังคงอยู่ครบถ้วน');
+      }
+    },
+    [activeRound, refreshAllData, requireClient, toast]
+  );
+
+  const adminReassignTeacher = useCallback(
+    async (studentId: string, newTeacherId: string, reason: string) => {
+      const client = requireClient();
+      if (!client || !activeRound) return;
+      await client
+        .from('teacher_student_matches')
+        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason })
+        .eq('student_id', studentId)
+        .eq('round_id', activeRound.id)
+        .eq('status', 'accepted');
+      const { error } = await client.from('teacher_student_matches').insert({
+        student_id: studentId,
+        teacher_id: newTeacherId,
+        round_id: activeRound.id,
+        status: 'accepted',
+      });
+      if (error) toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'เปลี่ยนครูนิเทศสำเร็จ', 'ความสัมพันธ์กับพี่เลี้ยงและชั่วโมงเดิมไม่เปลี่ยนแปลง');
+      }
+    },
+    [activeRound, refreshAllData, requireClient, toast]
+  );
+
+  const adminImportUsers = useCallback(
+    async (rows: Array<{ email: string; fullName: string; role: UserRole; department?: DepartmentName; studyLevel?: StudyLevel; studentCode?: string }>) => {
+      const client = requireClient();
+      if (!client) return { ok: false, message: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { data, error } = await client.functions.invoke('import-users', { body: { rows } });
+      if (error) return { ok: false, message: error.message };
+      await refreshAllData();
+      return { ok: true, message: `นำเข้าผ่าน Edge Function สำเร็จ (${data?.results?.length ?? 0} รายการ)` };
+    },
+    [refreshAllData, requireClient]
+  );
+
+  // --- Independent Matching ---
+  const createMatchRequest = useCallback(
+    async (type: MatchType, targetId: string, studentId: string, branchId?: string, message?: string) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) {
+        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน', 'กรุณาให้ผู้ดูแลระบบเปิดรอบการฝึกงานก่อน');
+        return;
+      }
+      const { error } = await client.from('match_requests').insert({
+        match_type: type,
+        requester_id: currentUser.id,
+        target_id: targetId,
+        student_id: studentId,
+        company_branch_id: branchId ?? null,
+        round_id: activeRound.id,
+        status: 'pending',
+        message: message ?? 'ส่งคำขอจับคู่ผ่านระบบ Smart Internship',
+      });
+      if (error) toast('error', 'ส่งคำขอไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ส่งคำขอจับคู่เรียบร้อย');
+      }
+    },
+    [activeRound, currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const respondMatchRequest = useCallback(
+    async (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const req = matchRequests.find((r) => r.id === requestId);
+      if (!req) return;
+      const { error } = await client
+        .from('match_requests')
+        .update({ status: action, response_note: note ?? null, responded_at: new Date().toISOString() })
+        .eq('id', requestId);
+      if (error) {
+        toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
+        return;
+      }
+      if (action === 'accepted') {
+        if (req.matchType === 'teacher_student') {
+          await client.from('teacher_student_matches').insert({
+            teacher_id: req.requesterId === req.studentId ? req.targetId : req.requesterId,
+            student_id: req.studentId,
+            round_id: req.roundId,
+            status: 'accepted',
+          });
+        } else {
+          const mentorId = req.targetId === req.studentId ? req.requesterId : req.targetId;
+          const branchId = req.companyBranchId ?? getProfileById(mentorId)?.companyBranchId;
+          if (branchId) {
+            await client.from('mentor_student_matches').insert({
+              mentor_id: mentorId,
+              student_id: req.studentId,
+              company_branch_id: branchId,
+              round_id: req.roundId,
+              status: 'accepted',
+            });
+          }
+        }
+      }
+      await refreshAllData();
+      toast('success', action === 'accepted' ? 'ยืนยันการจับคู่แล้ว' : 'อัปเดตสถานะคำขอแล้ว');
+    },
+    [getProfileById, matchRequests, refreshAllData, requireClient, toast]
+  );
+
+  const createInviteCode = useCallback(
+    async (type: MatchType, branchId?: string) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return null;
+      const code = `IC-${type === 'teacher_student' ? 'TEA' : 'MEN'}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      const { data, error } = await client
+        .from('match_invite_codes')
+        .insert({
+          code,
+          match_type: type,
+          owner_id: currentUser.id,
+          company_branch_id: branchId ?? null,
+          round_id: activeRound.id,
+          expires_at: new Date(Date.now() + 30 * 86400000).toISOString(),
+        })
+        .select('*')
+        .single();
+      if (error || !data) {
+        toast('error', 'สร้างรหัสเชิญไม่สำเร็จ', error?.message);
+        return null;
+      }
+      await refreshAllData();
+      toast('success', 'สร้างรหัสเชิญและ QR Code แล้ว', code);
+      return {
+        id: String(data.id),
+        code,
+        matchType: type,
+        ownerId: currentUser.id,
+        companyBranchId: branchId,
+        roundId: activeRound.id,
+        expiresAt: String(data.expires_at),
+        usedCount: 0,
+        maxUses: Number(data.max_uses ?? 20),
+        isActive: true,
+      };
+    },
+    [activeRound, currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const redeemInviteCode = useCallback(
+    async (rawCode: string) => {
+      const client = requireClient();
+      if (!client) return { ok: false, message: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('redeem_match_invite', { p_code: rawCode.trim() });
+      if (error) return { ok: false, message: error.message };
+      await refreshAllData();
+      return { ok: true, message: 'ส่งคำขอจับคู่ด้วยรหัสเชิญเรียบร้อย' };
+    },
+    [refreshAllData, requireClient]
+  );
+
+  const configureMentorSchedule = useCallback(
+    async (matchId: string, cfg: { shiftType: ShiftType; workStartTime: string; workEndTime: string; breakMinutes: number; holidayDays: number[] }) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('mentor_student_matches')
+        .update({
+          shift_type: cfg.shiftType,
+          work_start_time: cfg.workStartTime,
+          work_end_time: cfg.workEndTime,
+          break_minutes: cfg.breakMinutes,
+          holiday_days: cfg.holidayDays,
+          is_schedule_configured: true,
+        })
+        .eq('id', matchId);
+      if (error) toast('error', 'บันทึกตารางเวลาไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'บันทึกตารางเวลางานและเปิดสิทธิ์ลงเวลาแล้ว');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  // --- Attendance ---
+  const checkInAttendance = useCallback(
+    async (payload: { lat?: number; lng?: number; distanceM?: number; isOffsite: boolean; offsiteReason?: string }) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return;
+      const match = getActiveMentorMatch(currentUser.id);
+      if (!match) {
+        toast('error', 'ยังไม่สามารถลงเวลาได้', 'กรุณาจับคู่กับพี่เลี้ยงก่อน');
+        return;
+      }
+      const { error } = await client.from('attendance_records').insert({
+        student_id: currentUser.id,
+        mentor_match_id: match.id,
+        round_id: activeRound.id,
+        work_date: new Date().toISOString().slice(0, 10),
+        shift_type: match.shiftType,
+        check_in_at: new Date().toISOString(),
+        check_in_lat: payload.lat ?? null,
+        check_in_lng: payload.lng ?? null,
+        check_in_distance_m: payload.distanceM ?? null,
+        is_offsite: payload.isOffsite,
+        offsite_reason: payload.offsiteReason ?? null,
+        break_minutes: match.breakMinutes,
+        status: payload.isOffsite ? 'offsite_pending' : 'present',
+      });
+      if (error) toast('error', 'ลงเวลาเข้างานไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ลงเวลาเข้างานสำเร็จ');
+      }
+    },
+    [activeRound, currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast]
+  );
+
+  const checkOutAttendance = useCallback(
+    async (recordId: string, lat?: number, lng?: number) => {
+      const client = requireClient();
+      if (!client) return;
+      const rec = attendance.find((a) => a.id === recordId);
+      const nowIso = new Date().toISOString();
+      const net = calculateNetHours(rec?.checkInAt, nowIso, rec?.breakMinutes ?? 60);
+      const { error } = await client
+        .from('attendance_records')
+        .update({ check_out_at: nowIso, check_out_lat: lat ?? null, check_out_lng: lng ?? null, net_hours: net })
+        .eq('id', recordId);
+      if (error) toast('error', 'ลงเวลาออกงานไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ลงเวลาออกงานสำเร็จ');
+      }
+    },
+    [attendance, refreshAllData, requireClient, toast]
+  );
+
+  const submitAttendanceCorrection = useCallback(
+    async (payload: { workDate: string; requestedCheckIn: string; requestedCheckOut: string; reason: string }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, message: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const match = getActiveMentorMatch(currentUser.id);
+      if (!match) return { ok: false, message: 'ยังไม่มีพี่เลี้ยงสถานประกอบการ' };
+      const { error } = await client.from('attendance_corrections').insert({
+        student_id: currentUser.id,
+        mentor_id: match.mentorId,
+        work_date: payload.workDate,
+        requested_check_in: payload.requestedCheckIn,
+        requested_check_out: payload.requestedCheckOut,
+        reason: payload.reason,
+      });
+      if (error) return { ok: false, message: error.message };
+      await refreshAllData();
+      toast('success', 'ส่งคำขอแก้ไขเวลาย้อนหลังแล้ว');
+      return { ok: true, message: 'ส่งคำขอสำเร็จ' };
+    },
+    [currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast]
+  );
+
+  const reviewAttendanceCorrection = useCallback(
+    async (id: string, status: ReviewStatus, mentorNote: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('attendance_corrections')
+        .update({ status, mentor_note: mentorNote, reviewed_at: new Date().toISOString() })
+        .eq('id', id);
+      if (error) toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'อัปเดตคำขอแก้ไขเวลาแล้ว');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  // --- Daily Logs ---
+  const saveDailyLog = useCallback(
+    async (payload: { id?: string; logDate: string; summary: string; skillsLearned: string; problems: string; solutions: string; attachmentNames: string[]; studentSignature?: string; submit: boolean }) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return;
+      const row = {
+        student_id: currentUser.id,
+        mentor_id: getActiveMentorMatch(currentUser.id)?.mentorId ?? null,
+        round_id: activeRound.id,
+        log_date: payload.logDate,
+        summary: payload.summary,
+        skills_learned: payload.skillsLearned,
+        problems: payload.problems,
+        solutions: payload.solutions,
+        attachments: payload.attachmentNames,
+        student_signature_url: payload.studentSignature ?? null,
+        status: payload.submit ? 'submitted' : 'draft',
+        submitted_at: payload.submit ? new Date().toISOString() : null,
+      };
+      const { error } = payload.id
+        ? await client.from('daily_logs').update(row).eq('id', payload.id)
+        : await client.from('daily_logs').insert(row);
+      if (error) toast('error', 'บันทึกประจำวันไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', payload.submit ? 'ส่งบันทึกประจำวันแล้ว' : 'บันทึกฉบับร่างแล้ว');
+      }
+    },
+    [activeRound, currentUser, getActiveMentorMatch, refreshAllData, requireClient, toast]
+  );
+
+  const reviewDailyLog = useCallback(
+    async (logId: string, status: ReviewStatus, feedback: string, mentorSignature?: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('daily_logs')
+        .update({ status, mentor_feedback: feedback, mentor_signature_url: mentorSignature ?? null, reviewed_at: new Date().toISOString() })
+        .eq('id', logId);
+      if (error) toast('error', 'ตรวจบันทึกไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'บันทึกผลการตรวจสอบเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  // --- Tasks ---
+  const createTask = useCallback(
+    async (payload: { title: string; description: string; priority: TaskItem['priority']; dueAt: string; maxScore: number; assignedStudentIds: string[] }) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return;
+      const { data: created, error } = await client
+        .from('tasks')
+        .insert({
+          mentor_id: currentUser.id,
+          round_id: activeRound.id,
+          title: payload.title,
+          description: payload.description,
+          priority: payload.priority,
+          due_at: payload.dueAt,
+          max_score: payload.maxScore,
+        })
+        .select('id')
+        .single();
+      if (error || !created) {
+        toast('error', 'มอบหมายงานไม่สำเร็จ', error?.message);
+        return;
+      }
+      await client.from('task_assignments').insert(
+        payload.assignedStudentIds.map((studentId) => ({ task_id: created.id, student_id: studentId }))
+      );
+      await refreshAllData();
+      toast('success', 'มอบหมายงานเรียบร้อย');
+    },
+    [activeRound, currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const submitTaskVersion = useCallback(
+    async (assignmentId: string, note: string, fileNames: string[]) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { count } = await client
+        .from('task_submissions')
+        .select('id', { count: 'exact', head: true })
+        .eq('assignment_id', assignmentId);
+      const { error } = await client.from('task_submissions').insert({
+        assignment_id: assignmentId,
+        student_id: currentUser.id,
+        version_number: (count ?? 0) + 1,
+        note,
+        files: fileNames,
+      });
+      if (error) toast('error', 'ส่งงานไม่สำเร็จ', error.message);
+      else {
+        await client.from('task_assignments').update({ status: 'submitted' }).eq('id', assignmentId);
+        await refreshAllData();
+        toast('success', 'ส่งงานเรียบร้อย');
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const requestTaskExtension = useCallback(
+    async (assignmentId: string, requestedDueAt: string, reason: string) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { error } = await client.from('task_extension_requests').insert({
+        assignment_id: assignmentId,
+        student_id: currentUser.id,
+        requested_due_at: requestedDueAt,
+        reason,
+      });
+      if (error) toast('error', 'ขอขยายเวลาไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ส่งคำขอขยายเวลาแล้ว');
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const reviewTaskSubmission = useCallback(
+    async (assignmentId: string, status: ReviewStatus, score: number, feedback: string) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      await client
+        .from('task_assignments')
+        .update({ status: status === 'approved' ? 'approved' : 'revision_requested', latest_score: score })
+        .eq('id', assignmentId);
+      await client
+        .from('task_submissions')
+        .update({ status, score, feedback, reviewed_by: currentUser.id, reviewed_at: new Date().toISOString() })
+        .eq('assignment_id', assignmentId);
+      await refreshAllData();
+      toast('success', 'ตรวจงานและให้คะแนนเรียบร้อย');
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const reviewTaskExtension = useCallback(
+    async (assignmentId: string, status: ReviewStatus) => {
+      const client = requireClient();
+      if (!client) return;
+      await client.from('task_extension_requests').update({ status, reviewed_at: new Date().toISOString() }).eq('assignment_id', assignmentId);
+      await refreshAllData();
+      toast('success', 'อัปเดตคำขอขยายเวลาแล้ว');
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  // --- Leaves ---
+  const submitLeaveRequest = useCallback(
+    async (payload: { leaveType: 'sick' | 'personal'; durationType: LeaveRequest['durationType']; startDate: string; endDate: string; reason: string; evidenceName?: string }) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return;
+      const { error } = await client.from('leave_requests').insert({
+        student_id: currentUser.id,
+        mentor_id: getActiveMentorMatch(currentUser.id)?.mentorId ?? null,
+        teacher_id: getActiveTeacherMatch(currentUser.id)?.teacherId ?? null,
+        round_id: activeRound.id,
+        leave_type: payload.leaveType,
+        duration_type: payload.durationType,
+        start_date: payload.startDate,
+        end_date: payload.endDate,
+        reason: payload.reason,
+        evidence_path: payload.evidenceName ?? null,
+      });
+      if (error) toast('error', 'ยื่นใบลาไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ยื่นใบลาเรียบร้อย');
+      }
+    },
+    [activeRound, currentUser, getActiveMentorMatch, getActiveTeacherMatch, refreshAllData, requireClient, toast]
+  );
+
+  const mentorReviewLeave = useCallback(
+    async (leaveId: string, status: ReviewStatus, note: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('leave_requests')
+        .update({ mentor_status: status, mentor_note: note, mentor_reviewed_at: new Date().toISOString() })
+        .eq('id', leaveId);
+      if (error) toast('error', 'อัปเดตใบลาไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'อัปเดตสถานะใบลาเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const teacherAcknowledgeLeave = useCallback(
+    async (leaveId: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('leave_requests')
+        .update({ teacher_acknowledged: true, teacher_acknowledged_at: new Date().toISOString() })
+        .eq('id', leaveId);
+      if (error) toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ครูนิเทศรับทราบใบลาเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  // --- Evaluations ---
+  const saveEvaluation = useCallback(
+    async (payload: { studentId: string; evaluatorRole: 'mentor' | 'teacher'; scores: Record<string, number>; comments: string; signatureDataUrl?: string; finalize: boolean }) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return;
+      const activeCriteria = evalCriteria.filter((c) => c.evaluatorRole === payload.evaluatorRole && c.isActive);
+      const maxPossible = activeCriteria.reduce((s, c) => s + c.maxScore, 0) || 100;
+      const totalScore = activeCriteria.reduce((s, c) => s + (payload.scores[c.id] ?? 0), 0);
+      const percentage = Number(((totalScore / maxPossible) * 100).toFixed(2));
+      const { error } = await client.from('evaluations').upsert(
+        {
+          student_id: payload.studentId,
+          evaluator_id: currentUser.id,
+          evaluator_role: payload.evaluatorRole,
+          round_id: activeRound.id,
+          total_score: totalScore,
+          max_possible_score: maxPossible,
+          percentage,
+          result_label: getGradeLabel(percentage),
+          comments: payload.comments,
+          signature_url: payload.signatureDataUrl ?? null,
+          is_finalized: payload.finalize,
+          finalized_at: payload.finalize ? new Date().toISOString() : null,
+        },
+        { onConflict: 'student_id,evaluator_role,round_id' }
+      );
+      if (error) toast('error', 'บันทึกแบบประเมินไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', payload.finalize ? 'ยืนยันผลการประเมินเรียบร้อย' : 'บันทึกร่างแบบประเมินแล้ว');
+      }
+    },
+    [activeRound, currentUser, evalCriteria, refreshAllData, requireClient, toast]
+  );
+
+  // --- Communication ---
+  const markAllNotificationsRead = useCallback(async () => {
+    const client = requireClient();
+    if (!client || !currentUser) return;
+    await client.from('notifications').update({ is_read: true, read_at: new Date().toISOString() }).eq('user_id', currentUser.id);
+    await refreshAllData();
+  }, [currentUser, refreshAllData, requireClient]);
+
+  const markNotificationRead = useCallback(
+    async (id: string) => {
+      const client = requireClient();
+      if (!client) return;
+      await client.from('notifications').update({ is_read: true, read_at: new Date().toISOString() }).eq('id', id);
+      await refreshAllData();
+    },
+    [refreshAllData, requireClient]
+  );
+
+  const sendChatMessage = useCallback(
+    async (roomId: string, content: string, fileName?: string, fileType?: string) => {
+      const client = requireClient();
+      if (!client || !currentUser || (!content.trim() && !fileName)) return;
+      const { error } = await client.from('chat_messages').insert({
+        room_id: roomId,
+        sender_id: currentUser.id,
+        content: content.trim(),
+        file_name: fileName ?? null,
+        file_type: fileType ?? null,
+      });
+      if (error) toast('error', 'ส่งข้อความไม่สำเร็จ', error.message);
+      else await refreshAllData();
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const createAnnouncement = useCallback(
+    async (title: string, body: string, targetRoles: UserRole[], isPinned: boolean) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { error } = await client.from('announcements').insert({
+        author_id: currentUser.id,
+        title,
+        body,
+        target_roles: targetRoles,
+        is_pinned: isPinned,
+      });
+      if (error) toast('error', 'เผยแพร่ประกาศไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'เผยแพร่ประกาศเรียบร้อย');
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const submitConfidentialReport = useCallback(
+    async (payload: { category: string; subject: string; details: string; isAnonymous: boolean }) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { error } = await client.from('confidential_reports').insert({
+        reporter_id: currentUser.id,
+        category: payload.category,
+        subject: payload.subject,
+        details: payload.details,
+        is_anonymous: payload.isAnonymous,
+      });
+      if (error) toast('error', 'ส่งเรื่องไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'ส่งเรื่องร้องเรียนแบบเป็นความลับแล้ว');
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  const adminRespondReport = useCallback(
+    async (id: string, status: ConfidentialReport['status'], response: string) => {
+      const client = requireClient();
+      if (!client || !currentUser) return;
+      const { error } = await client
+        .from('confidential_reports')
+        .update({ status, admin_response: response, handled_by: currentUser.id })
+        .eq('id', id);
+      if (error) toast('error', 'อัปเดตไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'บันทึกการตอบกลับเรียบร้อย');
+      }
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
+  // --- Checklist ---
+  const toggleChecklistItem = useCallback(
+    async (id: string, fileName?: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const curr = checklist.find((c) => c.id === id);
+      if (!curr) return;
+      const { error } = await client
+        .from('document_checklists')
+        .update({ is_completed: fileName ? true : !curr.isCompleted, file_path: fileName ?? curr.fileName ?? null })
+        .eq('id', id);
+      if (error) toast('error', 'อัปเดตเอกสารไม่สำเร็จ', error.message);
+      else await refreshAllData();
+    },
+    [checklist, refreshAllData, requireClient, toast]
+  );
+
+  // --- Supervision ---
+  const scheduleSupervision = useCallback(
+    async (payload: { studentId: string; mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }) => {
+      const client = requireClient();
+      if (!client || !currentUser || !activeRound) return;
+      const m = getActiveMentorMatch(payload.studentId);
+      const count = supervisions.filter((s) => s.studentId === payload.studentId).length;
+      const { error } = await client.from('supervisions').insert({
+        teacher_id: currentUser.id,
+        student_id: payload.studentId,
+        mentor_id: m?.mentorId ?? null,
+        round_id: activeRound.id,
+        visit_number: count + 1,
+        mode: payload.mode,
+        scheduled_at: payload.scheduledAt,
+        location_or_link: payload.locationOrLink,
+        mentor_notified_at: m ? new Date().toISOString() : null,
+      });
+      if (error) toast('error', 'นัดหมายนิเทศไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'สร้างนัดหมายนิเทศเรียบร้อย');
+      }
+    },
+    [activeRound, currentUser, getActiveMentorMatch, refreshAllData, requireClient, supervisions, toast]
+  );
+
+  const respondSupervision = useCallback(
+    async (id: string, status: 'confirmed' | 'reschedule_requested', note?: string) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('supervisions')
+        .update({ student_status: status, reschedule_note: note ?? null })
+        .eq('id', id);
+      if (error) toast('error', 'ตอบรับไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'อัปเดตสถานะการนิเทศแล้ว');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  const recordSupervisionResult = useCallback(
+    async (id: string, summary: string, strengths: string, recommendations: string, evidenceNames: string[]) => {
+      const client = requireClient();
+      if (!client) return;
+      const { error } = await client
+        .from('supervisions')
+        .update({ summary, strengths, recommendations, evidence_files: evidenceNames, completed_at: new Date().toISOString() })
+        .eq('id', id);
+      if (error) toast('error', 'บันทึกผลไม่สำเร็จ', error.message);
+      else {
+        await refreshAllData();
+        toast('success', 'บันทึกผลการนิเทศเรียบร้อย');
+      }
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
+  return (
+    <AppContext.Provider
+      value={{
+        isSupabaseReady,
+        isLoadingData,
+        dbSchemaReady,
+        dbError,
+        hasSuperAdmin,
+        isAuthenticated,
+        isRecoveryMode,
+        currentUser,
+        profiles,
+        branches,
+        rounds,
+        studyGroups,
+        centralSettings,
+        activeRound,
+        teacherMatches,
+        mentorMatches,
+        matchRequests,
+        inviteCodes,
+        matchHistory,
+        attendance,
+        corrections,
+        dailyLogs,
+        tasks,
+        taskAssignments,
+        leaves,
+        evalCriteria,
+        evaluations,
+        notifications,
+        chatRooms,
+        chatMessages,
+        announcements,
+        confidentialReports,
+        supervisions,
+        checklist,
+        auditLogs,
+        toasts,
+        toast,
+        dismissToast,
+        refreshAllData,
+        getProfileById,
+        getBranchById,
+        getActiveMentorMatch,
+        getActiveTeacherMatch,
+        getAccumulatedHours,
+        unreadNotificationCount,
+        login,
+        register,
+        logout,
+        resendVerificationEmail,
+        updateCurrentProfile,
+        clearRecoveryMode,
+        adminUpdateUserStatus,
+        adminAddBranch,
+        adminAddRound,
+        adminCloseRound,
+        adminAddStudyGroup,
+        adminSaveSettings,
+        adminAddCriterion,
+        adminToggleCriterion,
+        adminTransferMentor,
+        adminReassignTeacher,
+        adminImportUsers,
+        createMatchRequest,
+        respondMatchRequest,
+        createInviteCode,
+        redeemInviteCode,
+        configureMentorSchedule,
+        checkInAttendance,
+        checkOutAttendance,
+        submitAttendanceCorrection,
+        reviewAttendanceCorrection,
+        saveDailyLog,
+        reviewDailyLog,
+        createTask,
+        submitTaskVersion,
+        requestTaskExtension,
+        reviewTaskSubmission,
+        reviewTaskExtension,
+        submitLeaveRequest,
+        mentorReviewLeave,
+        teacherAcknowledgeLeave,
+        saveEvaluation,
+        markAllNotificationsRead,
+        markNotificationRead,
+        sendChatMessage,
+        createAnnouncement,
+        submitConfidentialReport,
+        adminRespondReport,
+        toggleChecklistItem,
+        scheduleSupervision,
+        respondSupervision,
+        recordSupervisionResult,
+      }}
+    >
+      {children}
+    </AppContext.Provider>
+  );
+}
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}

@@ -1,0 +1,191 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { AlertCircle, LogOut, RefreshCw } from 'lucide-react';
+import { AppProvider, useApp } from './context/AppContext';
+import { AppLayout } from './components/layout/AppLayout';
+import { ToastContainer } from './components/ui/Common';
+import { AuthPage } from './pages/AuthPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { ProfilePage } from './pages/ProfilePage';
+import { MatchingPage } from './pages/MatchingPage';
+import { AttendancePage } from './pages/AttendancePage';
+import { DailyLogsPage } from './pages/DailyLogsPage';
+import { TasksPage } from './pages/TasksPage';
+import { LeavePage } from './pages/LeavePage';
+import { SupervisionPage } from './pages/SupervisionPage';
+import { EvaluationPage } from './pages/EvaluationPage';
+import { CommunicationPage } from './pages/CommunicationPage';
+import { ReportsPage } from './pages/ReportsPage';
+import { AdminPage } from './pages/AdminPage';
+
+const MIGRATION_FILES = [
+  'supabase/migrations/0001_initial_schema.sql',
+  'supabase/migrations/0002_rls_and_storage.sql',
+  'supabase/migrations/0003_triggers_and_realtime.sql',
+  'supabase/migrations/0004_has_super_admin_rpc.sql',
+];
+
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'เกิดข้อผิดพลาดที่ไม่คาดคิด' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] p-6">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#E6EAF2] p-6 space-y-4 shadow-sm">
+            <div className="flex items-start gap-3">
+              <AlertCircle size={22} className="text-[#DC2626] shrink-0 mt-0.5" />
+              <div>
+                <h1 className="text-base font-bold text-[#172033]">ไม่สามารถแสดงผลหน้าเว็บได้</h1>
+                <p className="text-xs text-[#5B677D] mt-1">{this.state.message}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-semibold cursor-pointer"
+            >
+              <RefreshCw size={15} /> โหลดหน้าเว็บใหม่
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AppRoutes() {
+  const {
+    isAuthenticated,
+    currentUser,
+    isLoadingData,
+    isRecoveryMode,
+    dbSchemaReady,
+    dbError,
+    refreshAllData,
+    logout,
+  } = useApp();
+
+  if (!isAuthenticated || isRecoveryMode) {
+    return (
+      <>
+        <AuthPage />
+        <ToastContainer />
+      </>
+    );
+  }
+
+  if (isLoadingData && !currentUser) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] p-6">
+        <div className="bg-white rounded-2xl border border-[#E6EAF2] px-6 py-5 flex items-center gap-3 text-sm text-[#5B677D] shadow-sm">
+          <RefreshCw size={18} className="animate-spin text-[#2563EB]" />
+          <span>กำลังโหลดข้อมูลจากฐานข้อมูล...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] p-6">
+        <div className="w-full max-w-lg bg-white rounded-2xl border border-[#E6EAF2] p-6 space-y-4 shadow-sm">
+          <div className="flex items-start gap-3">
+            <AlertCircle size={22} className="text-[#D97706] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h1 className="text-base font-bold text-[#172033]">
+                {dbSchemaReady === false
+                  ? 'ยังไม่ได้ติดตั้งโครงสร้างฐานข้อมูลใน Supabase'
+                  : 'ยังโหลดข้อมูลโปรไฟล์ผู้ใช้งานไม่สำเร็จ'}
+              </h1>
+              <p className="text-xs text-[#5B677D] leading-relaxed">
+                {dbError ||
+                  'พบบัญชีที่เข้าสู่ระบบอยู่ แต่ยังไม่มีข้อมูลในตาราง public.profiles กรุณาตรวจสอบว่าได้รัน SQL Migrations ครบแล้ว และยืนยันอีเมลเรียบร้อย'}
+              </p>
+            </div>
+          </div>
+
+          {dbSchemaReady === false && (
+            <div className="p-3.5 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#92400E] space-y-1.5">
+              <p className="font-semibold">รันไฟล์ต่อไปนี้ใน Supabase SQL Editor ตามลำดับ:</p>
+              <ol className="list-decimal list-inside font-mono space-y-0.5">
+                {MIGRATION_FILES.map((file) => (
+                  <li key={file}>{file}</li>
+                ))}
+              </ol>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => refreshAllData()}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw size={14} /> ลองโหลดใหม่
+            </button>
+            <button
+              type="button"
+              onClick={() => logout()}
+              className="inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-[#172033] text-xs font-semibold cursor-pointer"
+            >
+              <LogOut size={14} /> ออกจากระบบ
+            </button>
+          </div>
+        </div>
+        <ToastContainer />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <AppLayout>
+        <Routes>
+          <Route path="/" element={<DashboardPage />} />
+          <Route path="/profile" element={<ProfilePage />} />
+          <Route path="/matching" element={<MatchingPage />} />
+          <Route path="/attendance" element={<AttendancePage />} />
+          <Route path="/logs" element={<DailyLogsPage />} />
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/leave" element={<LeavePage />} />
+          <Route path="/supervision" element={<SupervisionPage />} />
+          <Route path="/evaluation" element={<EvaluationPage />} />
+          <Route path="/communication" element={<CommunicationPage />} />
+          <Route path="/reports" element={<ReportsPage />} />
+          <Route path="/admin" element={<AdminPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </AppLayout>
+      <ToastContainer />
+    </>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <BrowserRouter>
+        <AppProvider>
+          <AppRoutes />
+        </AppProvider>
+      </BrowserRouter>
+    </ErrorBoundary>
+  );
+}

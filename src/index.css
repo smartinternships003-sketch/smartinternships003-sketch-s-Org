@@ -1,0 +1,94 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Noto Sans Thai", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Noto Sans Thai", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Intarachai Pastel Sky Blue & Rose Pink Palette */
+  --color-sky-brand: #2563EB;
+  --color-sky-soft: #EFF6FF;
+  --color-sky-pastel: #BFDBFE;
+  --color-sky-mid: #38BDF8;
+
+  --color-rose-brand: #DB2777;
+  --color-rose-soft: #FDF2F8;
+  --color-rose-pastel: #FBCFE8;
+  --color-rose-mid: #F472B6;
+
+  --color-ink: #172033;
+  --color-ink-muted: #5B677D;
+  --color-line: #E6EAF2;
+  --color-canvas: #F8FAFC;
+  --color-surface: #FFFFFF;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: var(--color-ink);
+    background-color: var(--color-canvas);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Pastel soft header band utility */
+.bg-pastel-hero {
+  background: linear-gradient(125deg, #EFF6FF 0%, #FFFFFF 52%, #FDF2F8 100%);
+}
+
+/* Subtle scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+/* A4 Print Styles for Reports & Evaluation PDFs */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 14mm;
+  }
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    font-size: 11pt;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+  }
+}
