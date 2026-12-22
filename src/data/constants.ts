@@ -1,4 +1,5 @@
 import type { DepartmentName, StudyLevel, UserRole, AccountStatus } from '../types';
+import { isValidUuid } from '../lib/uuid';
 
 export const COLLEGE_NAME_TH = 'วิทยาลัยพณิชยการอินทราชัย';
 export const COLLEGE_NAME_EN = 'Intarachai Commercial College';
@@ -83,13 +84,17 @@ export function calculateProfileCompletion(profile: {
   companyBranchId?: string;
   jobTitle?: string;
 }): number {
-  const checks: boolean[] = [Boolean(profile.fullName?.trim()), Boolean(profile.phone?.trim()), Boolean(profile.email?.trim())];
+  const checks: boolean[] = [
+    Boolean(profile.fullName?.trim()),
+    Boolean(profile.phone?.trim()),
+    Boolean(profile.email?.trim()),
+  ];
 
   if (profile.role === 'student') {
     checks.push(
       Boolean(profile.studentCode?.trim()),
-      Boolean(profile.department),
-      Boolean(profile.studyLevel),
+      Boolean(profile.department?.trim()),
+      Boolean(profile.studyLevel?.trim()),
       Boolean(profile.studyGroup?.trim()),
       Boolean(profile.emergencyContactName?.trim()),
       Boolean(profile.emergencyContactPhone?.trim())
@@ -97,12 +102,13 @@ export function calculateProfileCompletion(profile: {
   } else if (profile.role === 'teacher') {
     checks.push(
       Boolean(profile.employeeCode?.trim()),
-      Boolean(profile.department),
+      Boolean(profile.department?.trim()),
       Boolean(profile.academicPosition?.trim())
     );
   } else if (profile.role === 'mentor') {
-    checks.push(Boolean(profile.companyBranchId), Boolean(profile.jobTitle?.trim()));
+    checks.push(isValidUuid(profile.companyBranchId), Boolean(profile.jobTitle?.trim()));
   } else {
+    // Admin / Super Admin does NOT require companyBranchId, department, or roundId
     checks.push(Boolean(profile.employeeCode?.trim()));
   }
 

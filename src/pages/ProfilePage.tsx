@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, MailCheck, ShieldAlert, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isValidUuid, nullableText, nullableUuid } from '../lib/uuid';
 import {
   ACCOUNT_STATUS_LABELS,
   DEPARTMENTS,
@@ -12,42 +13,125 @@ import { PageHeader, SignaturePad, UserAvatar, VerifiedBadge } from '../componen
 import type { DepartmentName, StudyLevel } from '../types';
 
 export function ProfilePage() {
-  const { currentUser, branches, updateCurrentProfile, resendVerificationEmail, logout, toast } = useApp();
+  const {
+    currentUser,
+    branches,
+    studyGroups,
+    updateCurrentProfile,
+    resendVerificationEmail,
+    logout,
+    toast,
+  } = useApp();
+
+  const [fullName, setFullName] = useState(currentUser?.fullName ?? '');
+  const [phone, setPhone] = useState(currentUser?.phone ?? '');
+  const [lineId, setLineId] = useState(currentUser?.lineId ?? '');
+  const [studentCode, setStudentCode] = useState(currentUser?.studentCode ?? '');
+  const [department, setDepartment] = useState<DepartmentName | ''>(currentUser?.department ?? '');
+  const [studyLevel, setStudyLevel] = useState<StudyLevel | ''>(currentUser?.studyLevel ?? '');
+  const [studyGroup, setStudyGroup] = useState(currentUser?.studyGroup ?? '');
+  const [emergencyContactName, setEmergencyContactName] = useState(currentUser?.emergencyContactName ?? '');
+  const [emergencyContactPhone, setEmergencyContactPhone] = useState(currentUser?.emergencyContactPhone ?? '');
+  const [employeeCode, setEmployeeCode] = useState(currentUser?.employeeCode ?? '');
+  const [academicPosition, setAcademicPosition] = useState(currentUser?.academicPosition ?? '');
+  const [companyBranchId, setCompanyBranchId] = useState(currentUser?.companyBranchId ?? '');
+  const [jobTitle, setJobTitle] = useState(currentUser?.jobTitle ?? '');
+  const [signatureDataUrl, setSignatureDataUrl] = useState<string | undefined>(currentUser?.signatureDataUrl);
+  const [saving, setSaving] = useState(false);
+
+  // Sync form state whenever the latest profile loads from Supabase
+  useEffect(() => {
+    if (!currentUser) return;
+    setFullName(currentUser.fullName ?? '');
+    setPhone(currentUser.phone ?? '');
+    setLineId(currentUser.lineId ?? '');
+    setStudentCode(currentUser.studentCode ?? '');
+    setDepartment(currentUser.department ?? '');
+    setStudyLevel(currentUser.studyLevel ?? '');
+    setStudyGroup(currentUser.studyGroup ?? '');
+    setEmergencyContactName(currentUser.emergencyContactName ?? '');
+    setEmergencyContactPhone(currentUser.emergencyContactPhone ?? '');
+    setEmployeeCode(currentUser.employeeCode ?? '');
+    setAcademicPosition(currentUser.academicPosition ?? '');
+    setCompanyBranchId(currentUser.companyBranchId ?? '');
+    setJobTitle(currentUser.jobTitle ?? '');
+    setSignatureDataUrl(currentUser.signatureDataUrl);
+  }, [currentUser]);
+
   if (!currentUser) return null;
 
-  const [fullName, setFullName] = useState(currentUser.fullName);
-  const [phone, setPhone] = useState(currentUser.phone);
-  const [lineId, setLineId] = useState(currentUser.lineId ?? '');
-  const [studentCode, setStudentCode] = useState(currentUser.studentCode ?? '');
-  const [department, setDepartment] = useState<DepartmentName>(currentUser.department ?? DEPARTMENTS[0]);
-  const [studyLevel, setStudyLevel] = useState<StudyLevel>(currentUser.studyLevel ?? 'ปวส.2');
-  const [studyGroup, setStudyGroup] = useState(currentUser.studyGroup ?? '');
-  const [emergencyContactName, setEmergencyContactName] = useState(currentUser.emergencyContactName ?? '');
-  const [emergencyContactPhone, setEmergencyContactPhone] = useState(currentUser.emergencyContactPhone ?? '');
-  const [employeeCode, setEmployeeCode] = useState(currentUser.employeeCode ?? '');
-  const [academicPosition, setAcademicPosition] = useState(currentUser.academicPosition ?? '');
-  const [companyBranchId, setCompanyBranchId] = useState(currentUser.companyBranchId ?? branches[0]?.id ?? '');
-  const [jobTitle, setJobTitle] = useState(currentUser.jobTitle ?? '');
-  const [signatureDataUrl, setSignatureDataUrl] = useState(currentUser.signatureDataUrl);
+  const filteredStudyGroups = department
+    ? studyGroups.filter((g) => g.department === department)
+    : studyGroups;
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateCurrentProfile({
-      fullName,
-      phone,
-      lineId,
-      studentCode,
-      department,
-      studyLevel,
-      studyGroup,
-      emergencyContactName,
-      emergencyContactPhone,
-      employeeCode,
-      academicPosition,
-      companyBranchId,
-      jobTitle,
-      signatureDataUrl,
-    });
+    if (!fullName.trim()) {
+      toast('error', 'กรุณากรอกชื่อ–นามสกุล');
+      return;
+    }
+    if (!phone.trim()) {
+      toast('error', 'กรุณากรอกเบอร์โทรศัพท์');
+      return;
+    }
+
+    // Build strictly role-relevant updates and convert empty UUIDs to undefined (DB stores NULL)
+    const commonUpdates = {
+      fullName: fullName.trim(),
+      phone: phone.trim(),
+      lineId: nullableText(lineId) ?? undefined,
+      signatureDataUrl: nullableText(signatureDataUrl) ?? undefined,
+    };
+
+    let roleUpdates: Parameters<typeof updateCurrentProfile>[0] = commonUpdates;
+
+    if (currentUser.role === 'student') {
+      if (studyGroup.trim() && !isValidUuid(studyGroup)) {
+        toast('error', 'กรุณาเลือกกลุ่มเรียนจากรายการที่ระบบกำหนด');
+        return;
+      }
+      roleUpdates = {
+        ...commonUpdates,
+        studentCode: nullableText(studentCode) ?? undefined,
+        department: department || undefined,
+        studyLevel: studyLevel || undefined,
+        studyGroup: nullableUuid(studyGroup) ?? undefined,
+        emergencyContactName: nullableText(emergencyContactName) ?? undefined,
+        emergencyContactPhone: nullableText(emergencyContactPhone) ?? undefined,
+      };
+    } else if (currentUser.role === 'teacher') {
+      roleUpdates = {
+        ...commonUpdates,
+        employeeCode: nullableText(employeeCode) ?? undefined,
+        department: department || undefined,
+        academicPosition: nullableText(academicPosition) ?? undefined,
+      };
+    } else if (currentUser.role === 'mentor') {
+      if (companyBranchId.trim() && !isValidUuid(companyBranchId)) {
+        toast('error', 'กรุณาเลือกสถานประกอบการ / สาขาให้ถูกต้อง');
+        return;
+      }
+      roleUpdates = {
+        ...commonUpdates,
+        companyBranchId: nullableUuid(companyBranchId) ?? undefined,
+        jobTitle: nullableText(jobTitle) ?? undefined,
+      };
+    } else {
+      // Admin / Super Admin does NOT send companyBranchId, studyGroup, or student fields
+      roleUpdates = {
+        ...commonUpdates,
+        employeeCode: nullableText(employeeCode) ?? undefined,
+        department: department || undefined,
+        academicPosition: nullableText(academicPosition) ?? undefined,
+      };
+    }
+
+    setSaving(true);
+    try {
+      await updateCurrentProfile(roleUpdates);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -59,14 +143,20 @@ export function ProfilePage() {
 
       {/* Profile Header & Completion Card */}
       <div className="bg-pastel-hero rounded-xl border border-[#E6EAF2] p-6 mb-6 flex flex-col sm:flex-row sm:items-center gap-5">
-        <UserAvatar src={currentUser.avatarUrl} name={currentUser.fullName} size="xl" />
+        <UserAvatar src={currentUser.avatarUrl} name={currentUser.fullName || currentUser.email} size="xl" />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-lg font-bold text-[#172033]">{currentUser.fullName}</h2>
+            <h2 className="text-lg font-bold text-[#172033]">
+              {currentUser.fullName || currentUser.email}
+            </h2>
             <VerifiedBadge verified={currentUser.isVerified} size={18} />
           </div>
           <p className="text-xs text-[#5B677D] mt-0.5 flex flex-wrap items-center gap-2">
-            <span>{ROLE_LABELS[currentUser.role]}</span>
+            <span>
+              {currentUser.isSuperAdmin
+                ? `${ROLE_LABELS[currentUser.role]}สูงสุด (Super Admin)`
+                : ROLE_LABELS[currentUser.role]}
+            </span>
             <span aria-hidden="true">·</span>
             <span>{currentUser.email}</span>
             <span aria-hidden="true">·</span>
@@ -164,9 +254,13 @@ export function ProfilePage() {
                 <label className="block text-xs font-medium text-[#172033] mb-1">สาขาวิชา</label>
                 <select
                   value={department}
-                  onChange={(e) => setDepartment(e.target.value as DepartmentName)}
+                  onChange={(e) => {
+                    setDepartment(e.target.value as DepartmentName | '');
+                    setStudyGroup('');
+                  }}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
                 >
+                  <option value="">— เลือกสาขาวิชา —</option>
                   {DEPARTMENTS.map((d) => (
                     <option key={d} value={d}>{d}</option>
                   ))}
@@ -176,9 +270,10 @@ export function ProfilePage() {
                 <label className="block text-xs font-medium text-[#172033] mb-1">ระดับชั้น</label>
                 <select
                   value={studyLevel}
-                  onChange={(e) => setStudyLevel(e.target.value as StudyLevel)}
+                  onChange={(e) => setStudyLevel(e.target.value as StudyLevel | '')}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
                 >
+                  <option value="">— เลือกระดับชั้น —</option>
                   {STUDY_LEVELS.map((l) => (
                     <option key={l} value={l}>{l}</option>
                   ))}
@@ -186,12 +281,23 @@ export function ProfilePage() {
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#172033] mb-1">กลุ่มเรียน</label>
-                <input
+                <select
                   value={studyGroup}
                   onChange={(e) => setStudyGroup(e.target.value)}
-                  placeholder="เช่น สทศ.2/1"
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
-                />
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
+                >
+                  <option value="">— ยังไม่ระบุกลุ่มเรียน —</option>
+                  {filteredStudyGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.roomCode} · {g.level}
+                    </option>
+                  ))}
+                </select>
+                {studyGroups.length === 0 && (
+                  <p className="text-[11px] text-[#7A869A] mt-1">
+                    ยังไม่มีรายการกลุ่มเรียนในระบบ ผู้ดูแลระบบสามารถเพิ่มได้ที่เมนูจัดการระบบ
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#172033] mb-1">ชื่อผู้ติดต่อฉุกเฉิน</label>
@@ -223,19 +329,24 @@ export function ProfilePage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-[#172033] mb-1">สาขาวิชาที่สังกัด</label>
+                <label className="block text-xs font-medium text-[#172033] mb-1">
+                  {currentUser.role === 'admin' ? 'สาขาวิชาที่สังกัด (ไม่บังคับ)' : 'สาขาวิชาที่สังกัด'}
+                </label>
                 <select
                   value={department}
-                  onChange={(e) => setDepartment(e.target.value as DepartmentName)}
+                  onChange={(e) => setDepartment(e.target.value as DepartmentName | '')}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
                 >
+                  <option value="">— ไม่ระบุ —</option>
                   {DEPARTMENTS.map((d) => (
                     <option key={d} value={d}>{d}</option>
                   ))}
                 </select>
               </div>
               <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-[#172033] mb-1">ตำแหน่งทางวิชาการ / บริหาร</label>
+                <label className="block text-xs font-medium text-[#172033] mb-1">
+                  {currentUser.role === 'admin' ? 'ตำแหน่งทางวิชาการ / บริหาร (ไม่บังคับ)' : 'ตำแหน่งทางวิชาการ / บริหาร'}
+                </label>
                 <input
                   value={academicPosition}
                   onChange={(e) => setAcademicPosition(e.target.value)}
@@ -254,12 +365,18 @@ export function ProfilePage() {
                   onChange={(e) => setCompanyBranchId(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
                 >
+                  <option value="">— เลือกสถานประกอบการ / สาขา —</option>
                   {branches.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.companyName} — {b.branchName}
                     </option>
                   ))}
                 </select>
+                {branches.length === 0 && (
+                  <p className="text-[11px] text-[#7A869A] mt-1">
+                    ยังไม่มีรายการสถานประกอบการในระบบ กรุณาแจ้งผู้ดูแลระบบเพิ่มข้อมูลสาขา
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#172033] mb-1">ตำแหน่งงาน</label>
@@ -285,10 +402,11 @@ export function ProfilePage() {
           </p>
           <button
             type="submit"
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-semibold cursor-pointer whitespace-nowrap"
+            disabled={saving}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer whitespace-nowrap"
           >
             <CheckCircle2 size={16} />
-            บันทึกข้อมูลโปรไฟล์
+            {saving ? 'กำลังบันทึก...' : 'บันทึกข้อมูลโปรไฟล์'}
           </button>
         </div>
       </form>

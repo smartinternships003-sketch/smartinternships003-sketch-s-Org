@@ -35,6 +35,7 @@ import type {
 } from '../types';
 import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isValidUuid, nullableText, nullableUuid, requireUuid } from '../lib/uuid';
 
 interface RegisterPayload {
   email: string;
@@ -116,7 +117,7 @@ interface AppContextValue {
   register: (payload: RegisterPayload) => Promise<{ ok: boolean; error?: string; isFirstSuperAdmin?: boolean }>;
   logout: () => Promise<void>;
   resendVerificationEmail: (email: string) => Promise<void>;
-  updateCurrentProfile: (updates: Partial<Profile>) => Promise<void>;
+  updateCurrentProfile: (updates: Partial<Profile>) => Promise<{ ok: boolean; error?: string }>;
   clearRecoveryMode: () => void;
 
   // Admin
@@ -989,45 +990,172 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const clearRecoveryMode = useCallback(() => setIsRecoveryMode(false), []);
 
   const updateCurrentProfile = useCallback(
-    async (updates: Partial<Profile>) => {
+    async (updates: Partial<Profile>): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser) return;
-      const merged = { ...currentUser, ...updates };
+      if (!client || !currentUser) {
+        return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนบันทึกข้อมูลโปรไฟล์' };
+      }
+
+      // Guard caller ID itself
+      const userIdCheck = requireUuid(currentUser.id, 'บัญชีผู้ใช้งาน');
+      if (!userIdCheck.ok) {
+        toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', userIdCheck.error);
+        return { ok: false, error: userIdCheck.error };
+      }
+
+      // Build merged view strictly for computing role-specific completion (never mutates role/privileges)
+      const merged: Profile = {
+        ...currentUser,
+        fullName: updates.fullName !== undefined ? updates.fullName.trim() : currentUser.fullName,
+        phone: updates.phone !== undefined ? updates.phone.trim() : currentUser.phone,
+        lineId: updates.lineId !== undefined ? (nullableText(updates.lineId) ?? undefined) : currentUser.lineId,
+        signatureDataUrl:
+          updates.signatureDataUrl !== undefined
+            ? (nullableText(updates.signatureDataUrl) ?? undefined)
+            : currentUser.signatureDataUrl,
+        studentCode:
+          currentUser.role === 'student' && updates.studentCode !== undefined
+            ? (nullableText(updates.studentCode) ?? undefined)
+            : currentUser.studentCode,
+        department:
+          (currentUser.role === 'student' || currentUser.role === 'teacher' || currentUser.role === 'admin') &&
+          updates.department !== undefined
+            ? (updates.department || undefined)
+            : currentUser.department,
+        studyLevel:
+          currentUser.role === 'student' && updates.studyLevel !== undefined
+            ? (updates.studyLevel || undefined)
+            : currentUser.studyLevel,
+        studyGroup:
+          currentUser.role === 'student' && updates.studyGroup !== undefined
+            ? (nullableUuid(updates.studyGroup) ?? undefined)
+            : currentUser.studyGroup,
+        emergencyContactName:
+          currentUser.role === 'student' && updates.emergencyContactName !== undefined
+            ? (nullableText(updates.emergencyContactName) ?? undefined)
+            : currentUser.emergencyContactName,
+        emergencyContactPhone:
+          currentUser.role === 'student' && updates.emergencyContactPhone !== undefined
+            ? (nullableText(updates.emergencyContactPhone) ?? undefined)
+            : currentUser.emergencyContactPhone,
+        employeeCode:
+          (currentUser.role === 'teacher' || currentUser.role === 'admin') && updates.employeeCode !== undefined
+            ? (nullableText(updates.employeeCode) ?? undefined)
+            : currentUser.employeeCode,
+        academicPosition:
+          (currentUser.role === 'teacher' || currentUser.role === 'admin') && updates.academicPosition !== undefined
+            ? (nullableText(updates.academicPosition) ?? undefined)
+            : currentUser.academicPosition,
+        companyBranchId:
+          currentUser.role === 'mentor' && updates.companyBranchId !== undefined
+            ? (nullableUuid(updates.companyBranchId) ?? undefined)
+            : currentUser.companyBranchId,
+        jobTitle:
+          currentUser.role === 'mentor' && updates.jobTitle !== undefined
+            ? (nullableText(updates.jobTitle) ?? undefined)
+            : currentUser.jobTitle,
+      };
+
+      // Validate role-specific UUID fields explicitly before sending anything to Supabase
+      let departmentUuid: string | null = null;
+      if (currentUser.role === 'student' || currentUser.role === 'teacher' || currentUser.role === 'admin') {
+        if (merged.department) {
+          const mappedDeptId = deptNameToId[merged.department];
+          if (!isValidUuid(mappedDeptId)) {
+            const msg = 'ไม่พบรหัส UUID ของสาขาวิชาในฐานข้อมูล กรุณารีเฟรชหน้าเว็บแล้วลองใหม่';
+            toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', msg);
+            return { ok: false, error: msg };
+          }
+          departmentUuid = mappedDeptId;
+        }
+      }
+
+      let studyGroupUuid: string | null = null;
+      if (currentUser.role === 'student' && updates.studyGroup !== undefined) {
+        const rawGroup = typeof updates.studyGroup === 'string' ? updates.studyGroup.trim() : '';
+        if (rawGroup) {
+          const check = requireUuid(rawGroup, 'กลุ่มเรียน');
+          if (!check.ok) {
+            toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', check.error);
+            return { ok: false, error: check.error };
+          }
+          studyGroupUuid = check.value;
+        }
+      } else if (currentUser.role === 'student') {
+        studyGroupUuid = nullableUuid(currentUser.studyGroup);
+      }
+
+      let branchUuid: string | null = null;
+      if (currentUser.role === 'mentor' && updates.companyBranchId !== undefined) {
+        const rawBranch = typeof updates.companyBranchId === 'string' ? updates.companyBranchId.trim() : '';
+        if (rawBranch) {
+          const check = requireUuid(rawBranch, 'สถานประกอบการ / สาขา');
+          if (!check.ok) {
+            toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', check.error);
+            return { ok: false, error: check.error };
+          }
+          branchUuid = check.value;
+        }
+      } else if (currentUser.role === 'mentor') {
+        branchUuid = nullableUuid(currentUser.companyBranchId);
+      }
+
       const completion = calculateProfileCompletion(merged);
-      const nextStatus: AccountStatus =
+
+      // Strictly role-scoped update payload — NEVER sends role, is_super_admin, is_verified,
+      // email_verified_at, verified_at, or verified_by from client!
+      const payload: Record<string, unknown> = {
+        full_name: merged.fullName,
+        phone: nullableText(merged.phone),
+        line_id: nullableText(merged.lineId),
+        signature_url: nullableText(merged.signatureDataUrl),
+        profile_completion: completion,
+      };
+
+      if (currentUser.role === 'student') {
+        payload.student_code = nullableText(merged.studentCode);
+        payload.department_id = departmentUuid;
+        payload.study_level = merged.studyLevel || null;
+        payload.study_group_id = studyGroupUuid;
+        payload.emergency_contact_name = nullableText(merged.emergencyContactName);
+        payload.emergency_contact_phone = nullableText(merged.emergencyContactPhone);
+      } else if (currentUser.role === 'teacher') {
+        payload.employee_code = nullableText(merged.employeeCode);
+        payload.department_id = departmentUuid;
+        payload.academic_position = nullableText(merged.academicPosition);
+      } else if (currentUser.role === 'mentor') {
+        payload.company_branch_id = branchUuid;
+        payload.job_title = nullableText(merged.jobTitle);
+      } else {
+        // Admin / Super Admin: does NOT touch company_branch_id, student fields, or require round/department
+        payload.employee_code = nullableText(merged.employeeCode);
+        payload.department_id = departmentUuid;
+        payload.academic_position = nullableText(merged.academicPosition);
+      }
+
+      // Only transition incomplete/revision_requested -> pending_approval when 100% + email confirmed.
+      // Never downgrade or overwrite an already-approved account (incl. Super Admin).
+      if (
         completion === 100 &&
         currentUser.emailVerified &&
         (currentUser.accountStatus === 'incomplete' || currentUser.accountStatus === 'revision_requested')
-          ? 'pending_approval'
-          : currentUser.accountStatus;
+      ) {
+        payload.account_status = 'pending_approval';
+      }
 
       const { error } = await client
         .from('profiles')
-        .update({
-          full_name: merged.fullName,
-          phone: merged.phone,
-          line_id: merged.lineId ?? null,
-          student_code: merged.studentCode ?? null,
-          department_id: merged.department ? deptNameToId[merged.department] ?? null : null,
-          study_level: merged.studyLevel ?? null,
-          emergency_contact_name: merged.emergencyContactName ?? null,
-          emergency_contact_phone: merged.emergencyContactPhone ?? null,
-          employee_code: merged.employeeCode ?? null,
-          academic_position: merged.academicPosition ?? null,
-          company_branch_id: merged.companyBranchId ?? null,
-          job_title: merged.jobTitle ?? null,
-          signature_url: merged.signatureDataUrl ?? null,
-          profile_completion: completion,
-          account_status: nextStatus,
-        })
-        .eq('id', currentUser.id);
+        .update(payload)
+        .eq('id', userIdCheck.value);
 
       if (error) {
         toast('error', 'บันทึกโปรไฟล์ไม่สำเร็จ', error.message);
-        return;
+        return { ok: false, error: error.message };
       }
+
       await refreshAllData();
-      toast('success', 'บันทึกข้อมูลโปรไฟล์เรียบร้อย');
+      toast('success', 'บันทึกข้อมูลโปรไฟล์เรียบร้อย', `ความสมบูรณ์ของโปรไฟล์ ${completion}%`);
+      return { ok: true };
     },
     [currentUser, deptNameToId, refreshAllData, requireClient, toast]
   );
@@ -1037,20 +1165,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (userIds: string[], status: AccountStatus, note?: string) => {
       const client = requireClient();
       if (!client || !currentUser || currentUser.role !== 'admin') return;
+      const validIds = userIds.filter(isValidUuid);
+      if (validIds.length === 0) {
+        toast('error', 'ไม่พบรหัสบัญชีผู้ใช้งานที่ถูกต้อง');
+        return;
+      }
       const { error } = await client
         .from('profiles')
         .update({
           account_status: status,
           is_verified: status === 'approved',
           verified_at: status === 'approved' ? new Date().toISOString() : null,
-          verified_by: currentUser.id,
-          admin_review_note: note ?? null,
+          verified_by: nullableUuid(currentUser.id),
+          admin_review_note: nullableText(note),
         })
-        .in('id', userIds);
+        .in('id', validIds);
       if (error) toast('error', 'อัปเดตสถานะไม่สำเร็จ', error.message);
       else {
         await refreshAllData();
-        toast('success', `อัปเดตสถานะ ${userIds.length} บัญชีแล้ว`);
+        toast('success', `อัปเดตสถานะ ${validIds.length} บัญชีแล้ว`);
       }
     },
     [currentUser, refreshAllData, requireClient, toast]
@@ -1122,10 +1255,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (roundId: string) => {
       const client = requireClient();
       if (!client || !currentUser) return;
+      const roundCheck = requireUuid(roundId, 'รอบการฝึกงาน');
+      if (!roundCheck.ok) {
+        toast('error', 'ปิดรอบไม่สำเร็จ', roundCheck.error);
+        return;
+      }
       const { error } = await client
         .from('internship_rounds')
-        .update({ is_closed: true, closed_at: new Date().toISOString(), closed_by: currentUser.id })
-        .eq('id', roundId);
+        .update({ is_closed: true, closed_at: new Date().toISOString(), closed_by: nullableUuid(currentUser.id) })
+        .eq('id', roundCheck.value);
       if (error) toast('error', 'ปิดรอบไม่สำเร็จ', error.message);
       else {
         await refreshAllData();
@@ -1139,15 +1277,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (group: Omit<StudyGroupItem, 'id'>) => {
       const client = requireClient();
       if (!client) return;
-      const deptId = deptNameToId[group.department];
-      if (!deptId) {
-        toast('error', 'ไม่พบข้อมูลสาขาวิชาในฐานข้อมูล');
+      const deptCheck = requireUuid(deptNameToId[group.department], 'สาขาวิชา');
+      if (!deptCheck.ok) {
+        toast('error', 'เพิ่มกลุ่มเรียนไม่สำเร็จ', deptCheck.error);
         return;
       }
       const { error } = await client.from('study_groups').insert({
-        department_id: deptId,
+        department_id: deptCheck.value,
         level: group.level,
-        room_code: group.roomCode,
+        room_code: group.roomCode.trim(),
       });
       if (error) toast('error', 'เพิ่มกลุ่มเรียนไม่สำเร็จ', error.message);
       else {
@@ -1220,18 +1358,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const adminTransferMentor = useCallback(
     async (studentId: string, newMentorId: string, newBranchId: string, reason: string) => {
       const client = requireClient();
-      if (!client || !activeRound) return;
-      await client
+      if (!client || !activeRound) {
+        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน');
+        return;
+      }
+      const sCheck = requireUuid(studentId, 'นักศึกษา');
+      const mCheck = requireUuid(newMentorId, 'พี่เลี้ยง');
+      const bCheck = requireUuid(newBranchId, 'สาขาสถานประกอบการ');
+      const rCheck = requireUuid(activeRound.id, 'รอบการฝึกงาน');
+      if (!sCheck.ok || !mCheck.ok || !bCheck.ok || !rCheck.ok) {
+        const err = !sCheck.ok ? sCheck.error : !mCheck.ok ? mCheck.error : !bCheck.ok ? bCheck.error : !rCheck.ok ? rCheck.error : '';
+        toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', err);
+        return;
+      }
+      const { error: endErr } = await client
         .from('mentor_student_matches')
-        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason })
-        .eq('student_id', studentId)
-        .eq('round_id', activeRound.id)
+        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason.trim() })
+        .eq('student_id', sCheck.value)
+        .eq('round_id', rCheck.value)
         .eq('status', 'accepted');
+      if (endErr) {
+        toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', endErr.message);
+        return;
+      }
       const { error } = await client.from('mentor_student_matches').insert({
-        student_id: studentId,
-        mentor_id: newMentorId,
-        company_branch_id: newBranchId,
-        round_id: activeRound.id,
+        student_id: sCheck.value,
+        mentor_id: mCheck.value,
+        company_branch_id: bCheck.value,
+        round_id: rCheck.value,
         status: 'accepted',
       });
       if (error) toast('error', 'ย้ายพี่เลี้ยงไม่สำเร็จ', error.message);
@@ -1246,17 +1400,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const adminReassignTeacher = useCallback(
     async (studentId: string, newTeacherId: string, reason: string) => {
       const client = requireClient();
-      if (!client || !activeRound) return;
-      await client
+      if (!client || !activeRound) {
+        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน');
+        return;
+      }
+      const sCheck = requireUuid(studentId, 'นักศึกษา');
+      const tCheck = requireUuid(newTeacherId, 'ครูนิเทศ');
+      const rCheck = requireUuid(activeRound.id, 'รอบการฝึกงาน');
+      if (!sCheck.ok || !tCheck.ok || !rCheck.ok) {
+        const err = !sCheck.ok ? sCheck.error : !tCheck.ok ? tCheck.error : !rCheck.ok ? rCheck.error : '';
+        toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', err);
+        return;
+      }
+      const { error: endErr } = await client
         .from('teacher_student_matches')
-        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason })
-        .eq('student_id', studentId)
-        .eq('round_id', activeRound.id)
+        .update({ status: 'ended', ended_at: new Date().toISOString(), end_reason: reason.trim() })
+        .eq('student_id', sCheck.value)
+        .eq('round_id', rCheck.value)
         .eq('status', 'accepted');
+      if (endErr) {
+        toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', endErr.message);
+        return;
+      }
       const { error } = await client.from('teacher_student_matches').insert({
-        student_id: studentId,
-        teacher_id: newTeacherId,
-        round_id: activeRound.id,
+        student_id: sCheck.value,
+        teacher_id: tCheck.value,
+        round_id: rCheck.value,
         status: 'accepted',
       });
       if (error) toast('error', 'เปลี่ยนครูนิเทศไม่สำเร็จ', error.message);
@@ -1288,13 +1457,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน', 'กรุณาให้ผู้ดูแลระบบเปิดรอบการฝึกงานก่อน');
         return;
       }
+      const targetCheck = requireUuid(targetId, 'ผู้รับคำขอ');
+      const studentCheck = requireUuid(studentId, 'นักศึกษา');
+      const roundCheck = requireUuid(activeRound.id, 'รอบการฝึกงาน');
+      if (!targetCheck.ok || !studentCheck.ok || !roundCheck.ok) {
+        toast('error', 'ส่งคำขอไม่สำเร็จ', !targetCheck.ok ? targetCheck.error : !studentCheck.ok ? studentCheck.error : !roundCheck.ok ? roundCheck.error : '');
+        return;
+      }
       const { error } = await client.from('match_requests').insert({
         match_type: type,
         requester_id: currentUser.id,
-        target_id: targetId,
-        student_id: studentId,
-        company_branch_id: branchId ?? null,
-        round_id: activeRound.id,
+        target_id: targetCheck.value,
+        student_id: studentCheck.value,
+        company_branch_id: nullableUuid(branchId),
+        round_id: roundCheck.value,
         status: 'pending',
         message: message ?? 'ส่งคำขอจับคู่ผ่านระบบ Smart Internship',
       });
@@ -1311,35 +1487,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (requestId: string, action: 'accepted' | 'rejected' | 'cancelled', note?: string) => {
       const client = requireClient();
       if (!client) return;
-      const req = matchRequests.find((r) => r.id === requestId);
+      const reqCheck = requireUuid(requestId, 'คำขอจับคู่');
+      if (!reqCheck.ok) {
+        toast('error', 'ดำเนินการไม่สำเร็จ', reqCheck.error);
+        return;
+      }
+      const req = matchRequests.find((r) => r.id === reqCheck.value);
       if (!req) return;
       const { error } = await client
         .from('match_requests')
-        .update({ status: action, response_note: note ?? null, responded_at: new Date().toISOString() })
-        .eq('id', requestId);
+        .update({ status: action, response_note: nullableText(note), responded_at: new Date().toISOString() })
+        .eq('id', reqCheck.value);
       if (error) {
         toast('error', 'ดำเนินการไม่สำเร็จ', error.message);
         return;
       }
       if (action === 'accepted') {
         if (req.matchType === 'teacher_student') {
-          await client.from('teacher_student_matches').insert({
+          const { error: mErr } = await client.from('teacher_student_matches').insert({
             teacher_id: req.requesterId === req.studentId ? req.targetId : req.requesterId,
             student_id: req.studentId,
             round_id: req.roundId,
             status: 'accepted',
           });
+          if (mErr) {
+            toast('error', 'สร้างความสัมพันธ์ครูนิเทศไม่สำเร็จ', mErr.message);
+            return;
+          }
         } else {
           const mentorId = req.targetId === req.studentId ? req.requesterId : req.targetId;
-          const branchId = req.companyBranchId ?? getProfileById(mentorId)?.companyBranchId;
-          if (branchId) {
-            await client.from('mentor_student_matches').insert({
-              mentor_id: mentorId,
-              student_id: req.studentId,
-              company_branch_id: branchId,
-              round_id: req.roundId,
-              status: 'accepted',
-            });
+          const branchId = nullableUuid(req.companyBranchId) ?? nullableUuid(getProfileById(mentorId)?.companyBranchId);
+          if (!branchId) {
+            toast('error', 'ไม่สามารถยืนยันการจับคู่ได้', 'ไม่พบสาขาสถานประกอบการของพี่เลี้ยง');
+            return;
+          }
+          const { error: mErr } = await client.from('mentor_student_matches').insert({
+            mentor_id: mentorId,
+            student_id: req.studentId,
+            company_branch_id: branchId,
+            round_id: req.roundId,
+            status: 'accepted',
+          });
+          if (mErr) {
+            toast('error', 'สร้างความสัมพันธ์พี่เลี้ยงไม่สำเร็จ', mErr.message);
+            return;
           }
         }
       }
@@ -1352,7 +1543,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const createInviteCode = useCallback(
     async (type: MatchType, branchId?: string) => {
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) return null;
+      if (!client || !currentUser || !activeRound) {
+        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน');
+        return null;
+      }
       const code = `IC-${type === 'teacher_student' ? 'TEA' : 'MEN'}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
       const { data, error } = await client
         .from('match_invite_codes')
@@ -1360,7 +1554,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           code,
           match_type: type,
           owner_id: currentUser.id,
-          company_branch_id: branchId ?? null,
+          company_branch_id: nullableUuid(branchId),
           round_id: activeRound.id,
           expires_at: new Date(Date.now() + 30 * 86400000).toISOString(),
         })
@@ -1524,7 +1718,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!client || !currentUser || !activeRound) return;
       const row = {
         student_id: currentUser.id,
-        mentor_id: getActiveMentorMatch(currentUser.id)?.mentorId ?? null,
+        mentor_id: nullableUuid(getActiveMentorMatch(currentUser.id)?.mentorId),
         round_id: activeRound.id,
         log_date: payload.logDate,
         summary: payload.summary,
@@ -1532,12 +1726,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         problems: payload.problems,
         solutions: payload.solutions,
         attachments: payload.attachmentNames,
-        student_signature_url: payload.studentSignature ?? null,
+        student_signature_url: nullableText(payload.studentSignature),
         status: payload.submit ? 'submitted' : 'draft',
         submitted_at: payload.submit ? new Date().toISOString() : null,
       };
-      const { error } = payload.id
-        ? await client.from('daily_logs').update(row).eq('id', payload.id)
+      const existingLogId = nullableUuid(payload.id);
+      const { error } = existingLogId
+        ? await client.from('daily_logs').update(row).eq('id', existingLogId)
         : await client.from('daily_logs').insert(row);
       if (error) toast('error', 'บันทึกประจำวันไม่สำเร็จ', error.message);
       else {
@@ -1587,9 +1782,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'มอบหมายงานไม่สำเร็จ', error?.message);
         return;
       }
-      await client.from('task_assignments').insert(
-        payload.assignedStudentIds.map((studentId) => ({ task_id: created.id, student_id: studentId }))
-      );
+      const validStudents = payload.assignedStudentIds.filter(isValidUuid);
+      if (validStudents.length > 0) {
+        const { error: assignErr } = await client.from('task_assignments').insert(
+          validStudents.map((studentId) => ({ task_id: created.id, student_id: studentId }))
+        );
+        if (assignErr) {
+          toast('error', 'สร้างงานสำเร็จแต่มอบหมายนักศึกษาไม่สำเร็จ', assignErr.message);
+          return;
+        }
+      }
       await refreshAllData();
       toast('success', 'มอบหมายงานเรียบร้อย');
     },
@@ -1676,15 +1878,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!client || !currentUser || !activeRound) return;
       const { error } = await client.from('leave_requests').insert({
         student_id: currentUser.id,
-        mentor_id: getActiveMentorMatch(currentUser.id)?.mentorId ?? null,
-        teacher_id: getActiveTeacherMatch(currentUser.id)?.teacherId ?? null,
+        mentor_id: nullableUuid(getActiveMentorMatch(currentUser.id)?.mentorId),
+        teacher_id: nullableUuid(getActiveTeacherMatch(currentUser.id)?.teacherId),
         round_id: activeRound.id,
         leave_type: payload.leaveType,
         duration_type: payload.durationType,
         start_date: payload.startDate,
         end_date: payload.endDate,
         reason: payload.reason,
-        evidence_path: payload.evidenceName ?? null,
+        evidence_path: nullableText(payload.evidenceName),
       });
       if (error) toast('error', 'ยื่นใบลาไม่สำเร็จ', error.message);
       else {
@@ -1733,14 +1935,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const saveEvaluation = useCallback(
     async (payload: { studentId: string; evaluatorRole: 'mentor' | 'teacher'; scores: Record<string, number>; comments: string; signatureDataUrl?: string; finalize: boolean }) => {
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) return;
+      if (!client || !currentUser || !activeRound) {
+        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน');
+        return;
+      }
+      const studentCheck = requireUuid(payload.studentId, 'นักศึกษา');
+      if (!studentCheck.ok) {
+        toast('error', 'บันทึกแบบประเมินไม่สำเร็จ', studentCheck.error);
+        return;
+      }
       const activeCriteria = evalCriteria.filter((c) => c.evaluatorRole === payload.evaluatorRole && c.isActive);
       const maxPossible = activeCriteria.reduce((s, c) => s + c.maxScore, 0) || 100;
       const totalScore = activeCriteria.reduce((s, c) => s + (payload.scores[c.id] ?? 0), 0);
       const percentage = Number(((totalScore / maxPossible) * 100).toFixed(2));
       const { error } = await client.from('evaluations').upsert(
         {
-          student_id: payload.studentId,
+          student_id: studentCheck.value,
           evaluator_id: currentUser.id,
           evaluator_role: payload.evaluatorRole,
           round_id: activeRound.id,
@@ -1749,7 +1959,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           percentage,
           result_label: getGradeLabel(percentage),
           comments: payload.comments,
-          signature_url: payload.signatureDataUrl ?? null,
+          signature_url: nullableText(payload.signatureDataUrl),
           is_finalized: payload.finalize,
           finalized_at: payload.finalize ? new Date().toISOString() : null,
         },
@@ -1786,12 +1996,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (roomId: string, content: string, fileName?: string, fileType?: string) => {
       const client = requireClient();
       if (!client || !currentUser || (!content.trim() && !fileName)) return;
+      const roomCheck = requireUuid(roomId, 'ห้องแชต');
+      if (!roomCheck.ok) {
+        toast('error', 'ส่งข้อความไม่สำเร็จ', roomCheck.error);
+        return;
+      }
       const { error } = await client.from('chat_messages').insert({
-        room_id: roomId,
+        room_id: roomCheck.value,
         sender_id: currentUser.id,
         content: content.trim(),
-        file_name: fileName ?? null,
-        file_type: fileType ?? null,
+        file_name: nullableText(fileName),
+        file_type: nullableText(fileType),
       });
       if (error) toast('error', 'ส่งข้อความไม่สำเร็จ', error.message);
       else await refreshAllData();
@@ -1877,13 +2092,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const scheduleSupervision = useCallback(
     async (payload: { studentId: string; mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }) => {
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) return;
-      const m = getActiveMentorMatch(payload.studentId);
-      const count = supervisions.filter((s) => s.studentId === payload.studentId).length;
+      if (!client || !currentUser || !activeRound) {
+        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน');
+        return;
+      }
+      const studentCheck = requireUuid(payload.studentId, 'นักศึกษา');
+      if (!studentCheck.ok) {
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', studentCheck.error);
+        return;
+      }
+      const m = getActiveMentorMatch(studentCheck.value);
+      const count = supervisions.filter((s) => s.studentId === studentCheck.value).length;
       const { error } = await client.from('supervisions').insert({
         teacher_id: currentUser.id,
-        student_id: payload.studentId,
-        mentor_id: m?.mentorId ?? null,
+        student_id: studentCheck.value,
+        mentor_id: nullableUuid(m?.mentorId),
         round_id: activeRound.id,
         visit_number: count + 1,
         mode: payload.mode,

@@ -226,6 +226,11 @@ export function SignaturePad({
   const handleDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const ctx = canvasRef.current?.getContext('2d');
     if (!ctx) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture unsupported
+    }
     drawingRef.current = true;
     const { x, y } = getPos(e);
     ctx.beginPath();
@@ -239,6 +244,7 @@ export function SignaturePad({
     const { x, y } = getPos(e);
     ctx.lineWidth = 2.2;
     ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
     ctx.strokeStyle = '#1E3A8A';
     ctx.lineTo(x, y);
     ctx.stroke();
@@ -254,15 +260,16 @@ export function SignaturePad({
 
   const clearPad = () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    }
     onChange(undefined);
   };
 
   return (
-    <div>
-      <div className="flex items-center justify-between mb-1.5">
+    <div className="space-y-2">
+      <div className="flex items-center justify-between">
         <span className="text-xs font-medium text-[#172033]">{label}</span>
         <button
           type="button"
@@ -281,12 +288,19 @@ export function SignaturePad({
           onPointerDown={handleDown}
           onPointerMove={handleMove}
           onPointerUp={handleUp}
-          onPointerLeave={handleUp}
+          onPointerCancel={handleUp}
           className="w-full h-28 touch-none cursor-crosshair block"
         />
       </div>
       {value && (
-        <p className="text-xs text-[#059669] mt-1">บันทึกลายมือชื่อแล้ว</p>
+        <div className="flex items-center gap-3 p-2.5 rounded-lg bg-[#F0FDF4] border border-[#BBF7D0]">
+          <img
+            src={value}
+            alt="ลายมือชื่อดิจิทัลที่บันทึกไว้"
+            className="h-10 w-auto max-w-[180px] object-contain bg-white rounded border border-[#E6EAF2] px-2"
+          />
+          <p className="text-xs font-medium text-[#047857]">บันทึกลายมือชื่อไว้แล้ว (วาดใหม่ด้านบนเพื่อเปลี่ยน)</p>
+        </div>
       )}
     </div>
   );
