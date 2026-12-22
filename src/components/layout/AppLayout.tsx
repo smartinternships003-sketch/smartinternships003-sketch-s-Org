@@ -40,7 +40,8 @@ const NAV_ITEMS: NavEntry[] = [
   { to: '/leave', label: 'การลาฝึกงาน', icon: CalendarOff },
   { to: '/supervision', label: 'การนิเทศ', icon: MapPin },
   { to: '/evaluation', label: 'ประเมินผล', icon: Award },
-  { to: '/communication', label: 'แจ้งเตือนและแชต', icon: MessageSquare },
+  { to: '/notifications', label: 'การแจ้งเตือน', icon: Bell },
+  { to: '/chat', label: 'แชตและประกาศ', icon: MessageSquare },
   { to: '/tickets', label: 'ร้องเรียน / แจ้งปัญหา', icon: LifeBuoy },
   { to: '/reports', label: 'รายงานและเอกสาร', icon: FileBarChart2 },
   { to: '/admin', label: 'ผู้ดูแลระบบ', icon: ShieldCheck, adminOnly: true },
@@ -70,7 +71,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
     { to: '/', label: 'หน้าหลัก', icon: LayoutDashboard },
     { to: '/attendance', label: 'ลงเวลา', icon: Clock },
     { to: '/tasks', label: 'งาน', icon: ClipboardList },
-    { to: '/communication', label: 'แชต', icon: MessageSquare },
+    { to: '/chat', label: 'แชต', icon: MessageSquare },
     { to: '/profile', label: 'โปรไฟล์', icon: UserCircle2 },
   ];
 
@@ -106,7 +107,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
             >
               <Icon size={18} className={active ? 'text-[#2563EB]' : 'text-[#7A869A]'} />
               <span className="truncate">{item.label}</span>
-              {item.to === '/communication' && unreadNotificationCount > 0 && (
+              {item.to === '/notifications' && unreadNotificationCount > 0 && (
                 <span className="ml-auto text-[11px] font-semibold text-[#DB2777] tabular-nums">
                   {unreadNotificationCount}
                 </span>
@@ -201,7 +202,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => navigate('/communication')}
+              onClick={() => navigate('/notifications')}
               className="relative p-2 rounded-lg text-[#5B677D] hover:text-[#172033] hover:bg-[#F1F5F9] transition-colors cursor-pointer"
               aria-label="การแจ้งเตือน"
             >

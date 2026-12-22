@@ -19,7 +19,8 @@ import { TasksPage } from './pages/TasksPage';
 import { LeavePage } from './pages/LeavePage';
 import { SupervisionPage } from './pages/SupervisionPage';
 import { EvaluationPage } from './pages/EvaluationPage';
-import { CommunicationPage } from './pages/CommunicationPage';
+import { NotificationsPage } from './pages/NotificationsPage';
+import { ChatPage } from './pages/ChatPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { AdminPage } from './pages/AdminPage';
 import { TicketsPage } from './pages/TicketsPage';
@@ -174,7 +175,9 @@ function AppRoutes() {
           <Route path="/leave" element={<LeavePage />} />
           <Route path="/supervision" element={<SupervisionPage />} />
           <Route path="/evaluation" element={<EvaluationPage />} />
-          <Route path="/communication" element={<CommunicationPage />} />
+          <Route path="/notifications" element={<NotificationsPage />} />
+          <Route path="/chat" element={<ChatPage />} />
+          <Route path="/communication" element={<Navigate to="/chat" replace />} />
           <Route path="/tickets" element={<TicketsPage />} />
           <Route path="/tickets/:ticketId" element={<TicketDetailPage />} />
           <Route path="/reports" element={<ReportsPage />} />

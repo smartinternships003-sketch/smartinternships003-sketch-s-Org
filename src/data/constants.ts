@@ -62,7 +62,7 @@ export const REVIEW_STATUS_LABELS = {
 } as const;
 
 export const ASSET_PATHS = {
-  campusBanner: '/src/assets/images/intarachai_campus_banner_1797838977496.jpg',
+  campusBanner: '/assets/aistudio/images_7f18600f.jpg',
   avatarStudent: '/src/assets/images/avatar_student_thai_1797838975449.jpg',
   avatarMentor: '/src/assets/images/avatar_mentor_thai_1797838979069.jpg',
   avatarTeacher: '/src/assets/images/avatar_teacher_thai_1797838978955.jpg',

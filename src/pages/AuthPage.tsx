@@ -116,17 +116,29 @@ export function AuthPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4 lg:p-8">
-      <div className="w-full max-w-5xl bg-white rounded-2xl border border-[#E6EAF2] overflow-hidden grid lg:grid-cols-2 items-stretch shadow-sm">
+    <div className="relative min-h-screen flex items-center justify-center p-4 lg:p-8 overflow-hidden bg-[#F8FAFC]">
+      <img
+        src={ASSET_PATHS.campusBanner}
+        alt=""
+        aria-hidden="true"
+        referrerPolicy="no-referrer"
+        className="absolute inset-0 w-full h-full object-cover scale-105 blur-[3px] opacity-35 pointer-events-none select-none"
+      />
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 bg-gradient-to-br from-[#EFF6FF]/75 via-[#FFFFFF]/65 to-[#FDF2F8]/80 pointer-events-none"
+      />
+
+      <div className="relative z-10 w-full max-w-5xl bg-white/95 backdrop-blur-md rounded-2xl border border-[#E6EAF2] overflow-hidden grid lg:grid-cols-2 items-stretch shadow-lg">
         {/* Visual Hero Panel */}
         <div className="relative hidden lg:flex flex-col justify-between p-8 bg-[#0F172A] text-white min-h-[580px]">
           <img
             src={ASSET_PATHS.campusBanner}
             alt={COLLEGE_NAME_TH}
             referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover"
+            className="absolute inset-0 w-full h-full object-cover object-center"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0F172A]/85 via-[#0F172A]/45 to-[#1E3A8A]/35" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0F172A]/88 via-[#0F172A]/20 to-[#0F172A]/30" />
 
           <div className="relative flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-white/95 text-[#2563EB] flex items-center justify-center">

@@ -35,6 +35,7 @@ export function TicketsPage() {
     getProfileById,
     refreshAllData,
     createTicket,
+    adminRespondReport,
     toast,
   } = useApp();
   const navigate = useNavigate();
@@ -51,6 +52,9 @@ export function TicketsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [activeReport, setActiveReport] = useState<ConfidentialReport | null>(null);
+  const [replyStatus, setReplyStatus] = useState<ConfidentialReport['status']>('reviewing');
+  const [replyText, setReplyText] = useState('');
+  const [isReplyingReport, setIsReplyingReport] = useState(false);
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | TicketStatus>('all');
@@ -462,13 +466,20 @@ export function TicketsPage() {
             <h3 className="text-sm font-semibold text-[#9D174D] flex items-center gap-2">
               <ShieldAlert size={16} /> เรื่องร้องเรียนแบบลับ / รายการเดิม ({visibleConfidentialReports.length})
             </h3>
+            <p className="text-[11px] text-[#9D174D]/80 mt-0.5">
+              รายการที่ส่งไว้ก่อนแยกระบบร้องเรียนออกจากหน้าแชต สามารถกดเปิดอ่าน{isTicketAdmin ? 'และบันทึกการตอบกลับได้ทันที' : 'รายละเอียดและดูคำตอบกลับได้'}
+            </p>
           </div>
           <div className="divide-y divide-[#E6EAF2]">
             {visibleConfidentialReports.map((r) => (
               <button
                 key={r.id}
                 type="button"
-                onClick={() => setActiveReport(r)}
+                onClick={() => {
+                  setActiveReport(r);
+                  setReplyStatus(r.status === 'open' ? 'reviewing' : r.status);
+                  setReplyText(r.adminResponse ?? '');
+                }}
                 className="w-full text-left p-4 hover:bg-[#FDF2F8]/40 transition-colors cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-2"
               >
                 <div className="min-w-0 space-y-1">
@@ -501,7 +512,20 @@ export function TicketsPage() {
         maxWidth="max-w-lg"
       >
         {activeReport && (
-          <div className="space-y-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!isTicketAdmin || isReplyingReport) return;
+              setIsReplyingReport(true);
+              try {
+                await adminRespondReport(activeReport.id, replyStatus, replyText.trim());
+                setActiveReport(null);
+              } finally {
+                setIsReplyingReport(false);
+              }
+            }}
+            className="space-y-4"
+          >
             <div className="text-xs text-[#5B677D] space-y-1">
               <p><strong>ประเภท:</strong> {activeReport.category}</p>
               <p><strong>ผู้แจ้ง:</strong> {activeReport.reporterName}</p>
@@ -510,22 +534,72 @@ export function TicketsPage() {
             <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] text-sm text-[#172033] whitespace-pre-wrap leading-relaxed">
               {activeReport.details}
             </div>
-            {activeReport.adminResponse && (
-              <div className="p-3.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs text-[#1E3A8A] whitespace-pre-wrap">
-                <p className="font-semibold mb-1">การตอบกลับจากผู้ดูแลระบบ:</p>
-                {activeReport.adminResponse}
-              </div>
+            {isTicketAdmin ? (
+              <>
+                <div>
+                  <label className="block text-xs font-semibold text-[#172033] mb-1">สถานะการดำเนินการ</label>
+                  <select
+                    value={replyStatus}
+                    onChange={(e) => setReplyStatus(e.target.value as ConfidentialReport['status'])}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2] bg-white"
+                  >
+                    <option value="open">เปิดเรื่อง</option>
+                    <option value="reviewing">กำลังตรวจสอบ</option>
+                    <option value="resolved">แก้ไขแล้ว</option>
+                    <option value="closed">ปิดเรื่อง</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#172033] mb-1">
+                    ข้อความตอบกลับ <span className="text-[#DC2626]">*</span>
+                  </label>
+                  <textarea
+                    rows={3}
+                    required
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    placeholder="พิมพ์ข้อความตอบกลับผู้แจ้งเรื่อง..."
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isReplyingReport}
+                    onClick={() => setActiveReport(null)}
+                    className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white text-xs font-semibold cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isReplyingReport}
+                    className="px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    {isReplyingReport ? 'กำลังบันทึก...' : 'บันทึกการตอบกลับ'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                {activeReport.adminResponse && (
+                  <div className="p-3.5 rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] text-xs text-[#1E3A8A] whitespace-pre-wrap">
+                    <p className="font-semibold mb-1">การตอบกลับจากผู้ดูแลระบบ:</p>
+                    {activeReport.adminResponse}
+                  </div>
+                )}
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setActiveReport(null)}
+                    className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white text-xs font-semibold cursor-pointer"
+                  >
+                    ปิดหน้าต่าง
+                  </button>
+                </div>
+              </>
             )}
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={() => setActiveReport(null)}
-                className="px-4 py-2 rounded-lg border border-[#E6EAF2] bg-white text-xs font-semibold cursor-pointer"
-              >
-                ปิดหน้าต่าง
-              </button>
-            </div>
-          </div>
+          </form>
         )}
       </Modal>
     </div>
