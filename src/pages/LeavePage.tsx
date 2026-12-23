@@ -14,11 +14,13 @@ import {
   FileText,
   History,
   Info,
+  Loader2,
   MessageSquare,
   Paperclip,
   Pencil,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -26,6 +28,7 @@ import {
   Upload,
   X,
   XCircle,
+  ZoomIn,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatThaiDate, formatThaiTime } from '../data/constants';
@@ -92,11 +95,49 @@ function getHistoryEventLabel(eventType: string): string {
     case 'teacher_acknowledged':
       return 'ครูนิเทศรับทราบใบลา';
     case 'message_added':
+    case 'reply':
       return 'ส่งข้อความเพิ่มเติมในใบลา';
     default:
       return eventType;
   }
 }
+
+function getRoleLabelThai(role?: string): string {
+  switch (role) {
+    case 'student':
+      return 'นักศึกษา';
+    case 'mentor':
+      return 'พี่เลี้ยง';
+    case 'teacher':
+      return 'ครูนิเทศ';
+    case 'admin':
+      return 'ผู้ดูแลระบบ';
+    default:
+      return role || 'ผู้ใช้งาน';
+  }
+}
+
+type KpiModalKey =
+  | null
+  | 'all'
+  | 'submitted'
+  | 'approved'
+  | 'rejected'
+  | 'revision_requested'
+  | 'days'
+  | 'hours'
+  | 'teacher_ack';
+
+const KPI_MODAL_TITLES: Record<Exclude<KpiModalKey, null>, { title: string; subtitle: string }> = {
+  all: { title: 'รายการใบลาทั้งหมด', subtitle: 'แสดงใบลาทั้งหมดตามขอบเขตสิทธิ์ของคุณ (ไม่รวมที่ยกเลิก)' },
+  submitted: { title: 'รายการใบลารออนุมัติ', subtitle: 'เรียงตามเวลาที่ส่งคำขอ กดเลือกรายการเพื่อพิจารณาได้ทันที' },
+  approved: { title: 'ใบลาที่อนุมัติแล้ว', subtitle: 'รายการที่พี่เลี้ยงอนุมัติแล้วและแสดงผลบนปฏิทินอัตโนมัติ' },
+  rejected: { title: 'ใบลาที่ไม่อนุมัติ', subtitle: 'รายการที่ไม่ผ่านการพิจารณาพร้อมเหตุผลจากพี่เลี้ยง' },
+  revision_requested: { title: 'ใบลารอข้อมูลเพิ่มเติม', subtitle: 'รายการที่พี่เลี้ยงขอรายละเอียดหรือหลักฐานเพิ่มเติม' },
+  days: { title: 'สรุปวันลาสะสม (เฉพาะที่อนุมัติแล้ว)', subtitle: 'ไม่นับใบลาที่รออนุมัติ ไม่อนุมัติ หรือยกเลิก' },
+  hours: { title: 'สรุปชั่วโมงลาสะสม (เฉพาะที่อนุมัติแล้ว)', subtitle: 'คำนวณตามตารางฝึกงานจริง และไม่นับเป็นชั่วโมงปฏิบัติงานจริง' },
+  teacher_ack: { title: 'ใบลาที่รอครูนิเทศรับทราบ', subtitle: 'ใบลาที่พี่เลี้ยงอนุมัติแล้ว (ครูนิเทศกดรับทราบและแสดงความเห็นเท่านั้น)' },
+};
 
 export function LeavePage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -119,6 +160,7 @@ export function LeavePage() {
     mentorReviewLeave,
     teacherAcknowledgeLeave,
     addLeaveMessage,
+    refreshAllData,
     toast,
   } = useApp();
 
@@ -158,10 +200,20 @@ export function LeavePage() {
   // Day Detail Modal
   const [selectedDay, setSelectedDay] = useState<{ isoDate: string; info: CalendarDayInfo } | null>(null);
 
+  // KPI / Pending Approval Queue Modal
+  const [kpiModal, setKpiModal] = useState<KpiModalKey>(null);
+  const [pendingSort, setPendingSort] = useState<'oldest' | 'newest'>('oldest');
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [notFoundLeaveNotice, setNotFoundLeaveNotice] = useState<string | null>(null);
+
   // Leave Detail Modal
   const [activeLeaveId, setActiveLeaveId] = useState<string | null>(null);
   const [signedEvidenceUrl, setSignedEvidenceUrl] = useState<string | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [signedMsgUrls, setSignedMsgUrls] = useState<Record<string, string>>({});
+  const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
 
   // Student Edit / Cancel in detail modal
   const [editMode, setEditMode] = useState(false);
@@ -175,6 +227,7 @@ export function LeavePage() {
   // Mentor review state
   const [mentorNote, setMentorNote] = useState('');
   const [mentorFile, setMentorFile] = useState<File | null>(null);
+  const [mentorReviewError, setMentorReviewError] = useState<string | null>(null);
   const mentorFileRef = useRef<HTMLInputElement>(null);
 
   // Teacher acknowledge state
@@ -204,20 +257,24 @@ export function LeavePage() {
     };
   }, [evidenceFile]);
 
-  // Open leave detail when navigated via notification (?leaveId=...)
-  useEffect(() => {
-    const qId = searchParams.get('leaveId');
-    if (qId && leaves.some((l) => l.id === qId)) {
-      setActiveLeaveId(qId);
-    }
-  }, [searchParams, leaves]);
+  // Accepted student IDs for mentor & teacher
+  const acceptedMentorStudentIds = useMemo(() => {
+    if (!currentUser || !isMentor) return new Set<string>();
+    return new Set(
+      mentorMatches
+        .filter((m) => m.mentorId === currentUser.id && m.status === 'accepted')
+        .map((m) => m.studentId)
+    );
+  }, [currentUser, isMentor, mentorMatches]);
 
-  // Keep endDate synced for half-day leave
-  useEffect(() => {
-    if (durationType !== 'full_day' && endDate !== startDate) {
-      setEndDate(startDate);
-    }
-  }, [durationType, startDate, endDate]);
+  const acceptedTeacherStudentIds = useMemo(() => {
+    if (!currentUser || !isTeacher) return new Set<string>();
+    return new Set(
+      teacherMatches
+        .filter((m) => m.teacherId === currentUser.id && m.status === 'accepted')
+        .map((m) => m.studentId)
+    );
+  }, [currentUser, isTeacher, teacherMatches]);
 
   // Role-visible leaves
   const visibleLeaves = useMemo(() => {
@@ -226,19 +283,35 @@ export function LeavePage() {
     if (isAdmin) return list;
     if (isStudent) return list.filter((l) => l.studentId === currentUser.id);
     if (isMentor) {
-      const matchedIds = new Set(
-        mentorMatches.filter((m) => m.mentorId === currentUser.id && m.status === 'accepted').map((m) => m.studentId)
-      );
-      return list.filter((l) => l.mentorId === currentUser.id || matchedIds.has(l.studentId));
+      return list.filter((l) => acceptedMentorStudentIds.has(l.studentId));
     }
     if (isTeacher) {
-      const matchedIds = new Set(
-        teacherMatches.filter((m) => m.teacherId === currentUser.id && m.status === 'accepted').map((m) => m.studentId)
-      );
-      return list.filter((l) => l.teacherId === currentUser.id || matchedIds.has(l.studentId));
+      return list.filter((l) => acceptedTeacherStudentIds.has(l.studentId));
     }
     return [];
-  }, [currentUser, leaves, isAdmin, isStudent, isMentor, isTeacher, mentorMatches, teacherMatches]);
+  }, [currentUser, leaves, isAdmin, isStudent, isMentor, isTeacher, acceptedMentorStudentIds, acceptedTeacherStudentIds]);
+
+  // Open leave detail or queue modal when navigated via notification / dashboard (?leaveId=... or ?view=...)
+  useEffect(() => {
+    const qId = searchParams.get('leaveId');
+    const qView = searchParams.get('view');
+    if (qId) {
+      const found = visibleLeaves.find((l) => l.id === qId);
+      if (found) {
+        setActiveLeaveId(qId);
+        setNotFoundLeaveNotice(null);
+      } else if (leaves.length > 0) {
+        setNotFoundLeaveNotice('ไม่พบใบลารายการที่ระบุ หรือคุณไม่มีสิทธิ์เข้าถึงใบลานี้');
+      }
+    } else {
+      setNotFoundLeaveNotice(null);
+    }
+    if (qView === 'pending') {
+      setKpiModal('submitted');
+    } else if (qView === 'teacher_ack') {
+      setKpiModal('teacher_ack');
+    }
+  }, [searchParams, visibleLeaves, leaves.length]);
 
   // Student list for Calendar selector (for Mentor / Teacher / Admin)
   const calendarStudents = useMemo(() => {
@@ -395,18 +468,43 @@ export function LeavePage() {
     [activeLeave, leaveHistory]
   );
 
+  // Keep endDate synced for half-day leave
+  useEffect(() => {
+    if (durationType !== 'full_day' && endDate !== startDate) {
+      setEndDate(startDate);
+    }
+  }, [durationType, startDate, endDate]);
+
   useEffect(() => {
     let cancelled = false;
     setSignedEvidenceUrl(null);
-    if (!activeLeave?.evidencePath || !supabase) return;
+    setEvidenceError(null);
+    if (!activeLeave?.evidencePath) {
+      setEvidenceLoading(false);
+      return;
+    }
+    if (!supabase) {
+      setEvidenceError('ยังไม่ได้เชื่อมต่อระบบจัดเก็บไฟล์');
+      setEvidenceLoading(false);
+      return;
+    }
+    setEvidenceLoading(true);
     supabase.storage
       .from(STORAGE_BUCKETS.leaveEvidence)
       .createSignedUrl(activeLeave.evidencePath, 3600)
-      .then(({ data }) => {
-        if (!cancelled && data?.signedUrl) setSignedEvidenceUrl(data.signedUrl);
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error || !data?.signedUrl) {
+          setEvidenceError('ไม่สามารถสร้างลิงก์เปิดไฟล์หลักฐานได้ อาจไม่มีสิทธิ์หรือไฟล์ไม่พร้อมใช้งาน');
+        } else {
+          setSignedEvidenceUrl(data.signedUrl);
+        }
       })
       .catch(() => {
-        // Ignore if file path is legacy or unavailable
+        if (!cancelled) setEvidenceError('เกิดข้อผิดพลาดระหว่างโหลดไฟล์หลักฐาน');
+      })
+      .finally(() => {
+        if (!cancelled) setEvidenceLoading(false);
       });
     return () => {
       cancelled = true;
@@ -450,6 +548,7 @@ export function LeavePage() {
     setCancelNote('');
     setMentorNote('');
     setMentorFile(null);
+    setMentorReviewError(null);
     setTeacherComment(activeLeave?.teacherComment ?? '');
     setReplyBody('');
     setReplyFile(null);
@@ -463,6 +562,7 @@ export function LeavePage() {
   const openLeaveDetail = useCallback(
     (leaveId: string) => {
       setActiveLeaveId(leaveId);
+      setNotFoundLeaveNotice(null);
       const next = new URLSearchParams(searchParams);
       next.set('leaveId', leaveId);
       setSearchParams(next, { replace: true });
@@ -478,6 +578,96 @@ export function LeavePage() {
       setSearchParams(next, { replace: true });
     }
   }, [searchParams, setSearchParams]);
+
+  const openKpiModal = useCallback(
+    (key: Exclude<KpiModalKey, null>) => {
+      setKpiModal(key);
+      if (key === 'submitted') {
+        const next = new URLSearchParams(searchParams);
+        next.set('view', 'pending');
+        setSearchParams(next, { replace: true });
+      } else if (key === 'teacher_ack') {
+        const next = new URLSearchParams(searchParams);
+        next.set('view', 'teacher_ack');
+        setSearchParams(next, { replace: true });
+      }
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const closeKpiModal = useCallback(() => {
+    setKpiModal(null);
+    if (searchParams.has('view')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('view');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  const handleRefresh = useCallback(async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    setPageError(null);
+    try {
+      await refreshAllData();
+    } catch (err) {
+      setPageError(err instanceof Error ? err.message : 'ไม่สามารถโหลดข้อมูลใบลาล่าสุดได้');
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isRefreshing, refreshAllData]);
+
+  // Filtered records for KPI / Queue modal
+  const kpiModalRecords = useMemo(() => {
+    if (!kpiModal) return [];
+    const activeOnly = visibleLeaves.filter((l) => !l.isCancelled);
+    let list: LeaveRequest[] = [];
+    switch (kpiModal) {
+      case 'all':
+        list = activeOnly;
+        break;
+      case 'submitted':
+        list = activeOnly.filter((l) => l.mentorStatus === 'submitted');
+        list.sort((a, b) =>
+          pendingSort === 'oldest'
+            ? (a.createdAt || '').localeCompare(b.createdAt || '')
+            : (b.createdAt || '').localeCompare(a.createdAt || '')
+        );
+        return list;
+      case 'approved':
+      case 'days':
+      case 'hours':
+        list = activeOnly.filter((l) => l.mentorStatus === 'approved');
+        break;
+      case 'rejected':
+        list = activeOnly.filter((l) => l.mentorStatus === 'rejected');
+        break;
+      case 'revision_requested':
+        list = activeOnly.filter((l) => l.mentorStatus === 'revision_requested');
+        break;
+      case 'teacher_ack':
+        list = activeOnly.filter((l) => l.mentorStatus === 'approved' && !l.teacherAcknowledged);
+        break;
+    }
+    return list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [kpiModal, visibleLeaves, pendingSort]);
+
+  // Approved leave breakdown per student (for Days / Hours KPI modal)
+  const approvedBreakdownByStudent = useMemo(() => {
+    const map = new Map<string, { studentId: string; count: number; days: number; hours: number }>();
+    visibleLeaves
+      .filter((l) => !l.isCancelled && l.mentorStatus === 'approved')
+      .forEach((l) => {
+        const m = getActiveMentorMatch(l.studentId);
+        const d = getLeaveDaysDisplay(l, getScheduledDailyHours(m));
+        const prev = map.get(l.studentId) ?? { studentId: l.studentId, count: 0, days: 0, hours: 0 };
+        prev.count += 1;
+        prev.days = Math.round((prev.days + d.days) * 100) / 100;
+        prev.hours = Math.round((prev.hours + d.hours) * 100) / 100;
+        map.set(l.studentId, prev);
+      });
+    return Array.from(map.values()).sort((a, b) => b.days - a.days);
+  }, [visibleLeaves, getActiveMentorMatch]);
 
   // Calendar grid generation
   const monthLabel = useMemo(() => getThaiMonthYearLabel(calYear, calMonth), [calYear, calMonth]);
@@ -621,18 +811,27 @@ export function LeavePage() {
 
   const handleMentorDecision = async (status: 'approved' | 'rejected' | 'revision_requested') => {
     if (!activeLeave || actionBusy) return;
+    setMentorReviewError(null);
     if ((status === 'rejected' || status === 'revision_requested') && !mentorNote.trim()) {
-      toast('warning', status === 'rejected' ? 'กรุณาระบุเหตุผลที่ไม่อนุมัติ' : 'กรุณาระบุข้อมูลเพิ่มเติมที่ต้องการ');
+      const msg =
+        status === 'rejected'
+          ? 'กรุณาระบุเหตุผลที่ไม่อนุมัติใบลาก่อนส่ง'
+          : 'กรุณาระบุข้อมูลเพิ่มเติมที่ต้องการจากนักศึกษาก่อนส่ง';
+      setMentorReviewError(msg);
+      toast('warning', 'กรุณาระบุเหตุผล', msg);
       return;
     }
     setActionBusy(true);
     try {
       const res = await mentorReviewLeave(activeLeave.id, status, mentorNote.trim(), mentorFile);
-      if (res.ok) {
-        setMentorNote('');
-        setMentorFile(null);
-        if (mentorFileRef.current) mentorFileRef.current.value = '';
+      if (!res.ok) {
+        setMentorReviewError(res.error || 'ไม่สามารถบันทึกผลการพิจารณาได้ กรุณาลองใหม่อีกครั้ง');
+        return;
       }
+      setMentorNote('');
+      setMentorFile(null);
+      setMentorReviewError(null);
+      if (mentorFileRef.current) mentorFileRef.current.value = '';
     } finally {
       setActionBusy(false);
     }
@@ -742,20 +941,59 @@ export function LeavePage() {
           title="การลาฝึกงานและปฏิทิน"
           subtitle="รองรับลาป่วย ลากิจ และลาอื่น ๆ (เต็มวัน/ครึ่งวัน) คำนวณชั่วโมงตามตารางจริง แนบหลักฐานปลอดภัย และติดตามผลแบบเรียลไทม์"
           actions={
-            isStudent && (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setCreateError(null);
-                  setCreateOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer whitespace-nowrap shadow-sm"
+                onClick={handleRefresh}
+                disabled={isRefreshing}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-xs font-semibold text-[#334155] cursor-pointer whitespace-nowrap disabled:opacity-60"
               >
-                <Plus size={15} /> ยื่นใบลา
+                <RefreshCw size={14} className={isRefreshing ? 'animate-spin' : ''} /> รีเฟรช
               </button>
-            )
+              {isStudent && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreateError(null);
+                    setCreateOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer whitespace-nowrap shadow-sm"
+                >
+                  <Plus size={15} /> ยื่นใบลา
+                </button>
+              )}
+            </div>
           }
         />
+
+        {pageError && (
+          <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#B91C1C] flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle size={15} className="shrink-0" /> {pageError}
+            </span>
+            <button type="button" onClick={handleRefresh} className="font-semibold underline cursor-pointer shrink-0">
+              ลองใหม่
+            </button>
+          </div>
+        )}
+
+        {notFoundLeaveNotice && (
+          <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs text-[#92400E] flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle size={15} className="shrink-0" /> {notFoundLeaveNotice}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setNotFoundLeaveNotice(null);
+                closeLeaveDetail();
+              }}
+              className="font-semibold underline cursor-pointer shrink-0"
+            >
+              ปิด
+            </button>
+          </div>
+        )}
 
         {/* Role-specific Alerts */}
         {isMentor && kpiStats.pending > 0 && (
@@ -763,44 +1001,61 @@ export function LeavePage() {
             <div className="flex items-center gap-2.5">
               <AlertTriangle size={18} className="shrink-0 text-[#DB2777]" />
               <span>
-                คุณมีใบลารอพิจารณา <strong>{kpiStats.pending} รายการ</strong> กรุณาตรวจสอบและแจ้งผลการอนุมัติหรือขอข้อมูลเพิ่มเติม
+                คุณมีใบลารอพิจารณา <strong>{kpiStats.pending} รายการ</strong> (เฉพาะนักศึกษาในความดูแลที่จับคู่สำเร็จแล้ว)
               </span>
             </div>
             <button
               type="button"
-              onClick={() => setFilterStatus('submitted')}
-              className="px-3 py-1.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs font-semibold cursor-pointer whitespace-nowrap self-start sm:self-auto"
+              onClick={() => openKpiModal('submitted')}
+              className="px-3.5 py-2 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs font-semibold cursor-pointer whitespace-nowrap self-start sm:self-auto shadow-xs"
             >
-              ดูรายการรออนุมัติ
+              ดูรายการรออนุมัติ ({kpiStats.pending})
             </button>
           </div>
         )}
 
         {isTeacher && kpiStats.teacherPendingAck > 0 && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-3 text-sm text-[#1E40AF]">
-            <Info size={18} className="shrink-0 text-[#2563EB]" />
-            <span>
-              มีใบลาที่พี่เลี้ยงอนุมัติแล้วและรอครูนิเทศรับทราบ <strong>{kpiStats.teacherPendingAck} รายการ</strong> (ครูนิเทศมีสิทธิ์รับทราบและแสดงความเห็นเท่านั้น)
-            </span>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-4 py-3 text-sm text-[#1E40AF]">
+            <div className="flex items-center gap-2.5">
+              <Info size={18} className="shrink-0 text-[#2563EB]" />
+              <span>
+                มีใบลาที่พี่เลี้ยงอนุมัติแล้วและรอครูนิเทศรับทราบ <strong>{kpiStats.teacherPendingAck} รายการ</strong> (ครูนิเทศมีสิทธิ์รับทราบและแสดงความเห็นเท่านั้น)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => openKpiModal('teacher_ack')}
+              className="px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer whitespace-nowrap self-start sm:self-auto shadow-xs"
+            >
+              ดูรายการรอรับทราบ ({kpiStats.teacherPendingAck})
+            </button>
           </div>
         )}
 
-        {/* 7 KPI Summary Cards */}
+        {/* 7 Clickable KPI Summary Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
-          {[
-            { label: 'ใบลาทั้งหมด', value: `${kpiStats.total}`, sub: kpiStats.cancelled > 0 ? `ยกเลิก ${kpiStats.cancelled}` : 'ไม่รวมยกเลิก', color: 'text-[#172033]' },
-            { label: 'รออนุมัติ', value: `${kpiStats.pending}`, sub: 'รอพี่เลี้ยงตรวจ', color: 'text-[#B45309]' },
-            { label: 'อนุมัติแล้ว', value: `${kpiStats.approved}`, sub: 'ยืนยันผลแล้ว', color: 'text-[#15803D]' },
-            { label: 'ไม่อนุมัติ', value: `${kpiStats.rejected}`, sub: 'ไม่ผ่านการพิจารณา', color: 'text-[#B91C1C]' },
-            { label: 'รอข้อมูลเพิ่มเติม', value: `${kpiStats.revision}`, sub: 'รอหลักฐาน/แก้ไข', color: 'text-[#BE185D]' },
-            { label: 'วันลาสะสม', value: `${kpiStats.totalDays}`, sub: `เดือนนี้ ${kpiStats.monthApprovedDays} วัน`, color: 'text-[#2563EB]' },
-            { label: 'ชั่วโมงลาสะสม', value: `${kpiStats.totalHours}`, sub: 'เฉพาะที่อนุมัติ', color: 'text-[#7E22CE]' },
-          ].map((card) => (
-            <div key={card.label} className="bg-white rounded-xl border border-[#E6EAF2] p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          {(
+            [
+              { key: 'all', label: 'ใบลาทั้งหมด', value: `${kpiStats.total}`, sub: kpiStats.cancelled > 0 ? `ยกเลิก ${kpiStats.cancelled} • กดดูรายการ` : 'ไม่รวมยกเลิก • กดดู', color: 'text-[#172033]', ring: 'hover:border-[#94A3B8]' },
+              { key: 'submitted', label: 'รออนุมัติ', value: `${kpiStats.pending}`, sub: 'กดดูรายการรออนุมัติ', color: 'text-[#B45309]', ring: 'hover:border-[#FBBF24]' },
+              { key: 'approved', label: 'อนุมัติแล้ว', value: `${kpiStats.approved}`, sub: 'กดดูรายการอนุมัติ', color: 'text-[#15803D]', ring: 'hover:border-[#4ADE80]' },
+              { key: 'rejected', label: 'ไม่อนุมัติ', value: `${kpiStats.rejected}`, sub: 'กดดูเหตุผล', color: 'text-[#B91C1C]', ring: 'hover:border-[#F87171]' },
+              { key: 'revision_requested', label: 'รอข้อมูลเพิ่มเติม', value: `${kpiStats.revision}`, sub: 'กดดูหลักฐาน/แก้ไข', color: 'text-[#BE185D]', ring: 'hover:border-[#F472B6]' },
+              { key: 'days', label: 'วันลาสะสม', value: `${kpiStats.totalDays}`, sub: `เดือนนี้ ${kpiStats.monthApprovedDays} วัน • ดูสรุป`, color: 'text-[#2563EB]', ring: 'hover:border-[#60A5FA]' },
+              { key: 'hours', label: 'ชั่วโมงลาสะสม', value: `${kpiStats.totalHours}`, sub: 'เฉพาะที่อนุมัติ • ดูสรุป', color: 'text-[#7E22CE]', ring: 'hover:border-[#C084FC]' },
+            ] as Array<{ key: Exclude<KpiModalKey, null>; label: string; value: string; sub: string; color: string; ring: string }>
+          ).map((card) => (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => openKpiModal(card.key)}
+              aria-label={`${card.label}: ${card.value}`}
+              className={`text-left bg-white rounded-xl border border-[#E6EAF2] ${card.ring} hover:shadow-sm p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all cursor-pointer active:scale-[0.99]`}
+            >
               <div className="text-[11px] font-medium text-[#5B677D]">{card.label}</div>
-              <div className={`text-2xl font-bold mt-1 ${card.color}`}>{card.value}</div>
-              <div className="text-[11px] text-[#8B97AD] mt-0.5">{card.sub}</div>
-            </div>
+              <div className={`text-2xl font-bold mt-1 tabular-nums ${card.color}`}>{card.value}</div>
+              <div className="text-[10px] text-[#8B97AD] mt-0.5 leading-snug">{card.sub}</div>
+            </button>
           ))}
         </div>
 
@@ -1476,7 +1731,9 @@ export function LeavePage() {
                     {activeLeaveStudent?.fullName ?? 'นักศึกษา'}
                   </div>
                   <div className="text-[11px] text-[#5B677D]">
+                    {activeLeaveStudent?.studentCode ? `รหัส ${activeLeaveStudent.studentCode} • ` : ''}
                     {activeLeaveStudent?.studyGroup ? `กลุ่มเรียน ${activeLeaveStudent.studyGroup}` : 'ไม่ระบุกลุ่มเรียน'}
+                    {activeLeaveStudent?.department ? ` • สาขา${activeLeaveStudent.department}` : ''}
                     {activeLeaveCompanyName ? ` • ${activeLeaveCompanyName}` : ''}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
@@ -1531,10 +1788,34 @@ export function LeavePage() {
                 <div className="font-semibold text-[#2563EB] mt-0.5">
                   {activeLeaveDaysInfo?.days ?? 0} วัน ({activeLeaveDaysInfo?.hours ?? 0} ชั่วโมง)
                 </div>
+                {activeLeave.mentorStatus !== 'approved' && !activeLeave.isCancelled && (
+                  <div className="text-[10px] text-[#B45309] mt-0.5">
+                    * ยังไม่นับเป็นวันลาสะสมจนกว่าพี่เลี้ยงจะอนุมัติ
+                  </div>
+                )}
+              </div>
+              <div>
+                <div className="text-[11px] text-[#64748B]">วันและเวลาที่ยื่นใบลา</div>
+                <div className="font-medium text-[#172033] mt-0.5">
+                  {formatThaiDate(activeLeave.createdAt)} เวลา {formatThaiTime(activeLeave.createdAt)} น.
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#64748B]">รหัสนักศึกษา / สาขาวิชา</div>
+                <div className="font-medium text-[#172033] mt-0.5">
+                  {activeLeaveStudent?.studentCode || '—'} • {activeLeaveStudent?.department || '—'}
+                </div>
               </div>
               <div>
                 <div className="text-[11px] text-[#64748B]">พี่เลี้ยงผู้พิจารณา</div>
-                <div className="font-medium text-[#172033] mt-0.5">{activeLeaveMentor?.fullName ?? 'ยังไม่ได้จับคู่'}</div>
+                <div className="font-medium text-[#172033] mt-0.5">
+                  {activeLeaveMentor?.fullName ?? 'ยังไม่ได้จับคู่'}
+                  {activeLeave.mentorReviewedAt && (
+                    <span className="block text-[10px] text-[#64748B]">
+                      พิจารณาเมื่อ {formatThaiDate(activeLeave.mentorReviewedAt)} {formatThaiTime(activeLeave.mentorReviewedAt)}
+                    </span>
+                  )}
+                </div>
               </div>
               <div>
                 <div className="text-[11px] text-[#64748B]">ครูนิเทศ</div>
@@ -1569,42 +1850,90 @@ export function LeavePage() {
               )}
             </div>
 
-            {/* Secure Private Evidence Preview */}
+            {/* Secure Private Evidence Preview with Lightbox Zoom */}
             {activeLeave.evidencePath && (
               <div className="rounded-xl border border-[#E6EAF2] p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold text-[#172033] flex items-center gap-1.5">
                     <Paperclip size={14} className="text-[#2563EB]" />
                     หลักฐานประกอบการลา ({activeLeave.evidenceName || 'ไฟล์แนบ'})
                   </div>
                   {signedEvidenceUrl && (
-                    <a
-                      href={signedEvidenceUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
-                    >
-                      <Download size={13} /> เปิด/ดาวน์โหลด
-                    </a>
+                    <div className="flex items-center gap-3">
+                      {((activeLeave.evidenceMimeType || '').startsWith('image/') ||
+                        /\.(jpg|jpeg|png|webp)$/i.test(activeLeave.evidenceName || activeLeave.evidencePath)) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLightbox({
+                              url: signedEvidenceUrl,
+                              title: activeLeave.evidenceName || 'หลักฐานประกอบการลา',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 text-[#DB2777] font-semibold hover:underline cursor-pointer"
+                        >
+                          <ZoomIn size={13} /> ขยายรูปภาพ
+                        </button>
+                      )}
+                      <a
+                        href={signedEvidenceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
+                      >
+                        <Download size={13} /> เปิด/ดาวน์โหลด
+                      </a>
+                    </div>
                   )}
                 </div>
-                {signedEvidenceUrl ? (
+                {evidenceLoading ? (
+                  <div className="text-[#64748B] flex items-center gap-2 py-2">
+                    <Loader2 size={14} className="animate-spin text-[#2563EB]" />
+                    กำลังสร้างลิงก์เข้าถึงไฟล์ที่ปลอดภัย...
+                  </div>
+                ) : evidenceError ? (
+                  <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-3 text-[#B91C1C]">
+                    {evidenceError}
+                  </div>
+                ) : signedEvidenceUrl ? (
                   (activeLeave.evidenceMimeType || '').startsWith('image/') ||
                   /\.(jpg|jpeg|png|webp)$/i.test(activeLeave.evidenceName || activeLeave.evidencePath) ? (
-                    <img
-                      src={signedEvidenceUrl}
-                      alt={activeLeave.evidenceName || 'หลักฐานการลา'}
-                      className="max-h-72 w-full object-contain rounded-lg border border-[#E6EAF2] bg-[#F8FAFC]"
-                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightbox({
+                          url: signedEvidenceUrl,
+                          title: activeLeave.evidenceName || 'หลักฐานประกอบการลา',
+                        })
+                      }
+                      className="block w-full group relative rounded-lg overflow-hidden border border-[#E6EAF2] bg-[#F8FAFC] cursor-zoom-in"
+                    >
+                      <img
+                        src={signedEvidenceUrl}
+                        alt={activeLeave.evidenceName || 'หลักฐานการลา'}
+                        className="max-h-72 w-full object-contain"
+                      />
+                      <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white opacity-90 group-hover:opacity-100">
+                        <ZoomIn size={12} /> คลิกเพื่อขยาย
+                      </span>
+                    </button>
                   ) : (
-                    <div className="flex items-center gap-2 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] p-3 text-[#334155]">
-                      <FileText size={18} className="text-[#DC2626]" />
-                      <span>เอกสาร PDF ปลอดภัย — กด “เปิด/ดาวน์โหลด” ด้านบนเพื่อดูไฟล์</span>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F8FAFC] border border-[#E6EAF2] p-3 text-[#334155]">
+                      <span className="inline-flex items-center gap-2">
+                        <FileText size={18} className="text-[#DC2626]" />
+                        เอกสาร PDF ปลอดภัย — กดปุ่มเปิดเอกสารเพื่อดูไฟล์
+                      </span>
+                      <a
+                        href={signedEvidenceUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-[#2563EB] text-white font-semibold shrink-0 hover:bg-[#1D4ED8]"
+                      >
+                        เปิดเอกสาร
+                      </a>
                     </div>
                   )
-                ) : (
-                  <div className="text-[#64748B]">กำลังสร้างลิงก์เข้าถึงไฟล์ที่ปลอดภัย...</div>
-                )}
+                ) : null}
               </div>
             )}
 
@@ -1707,17 +2036,26 @@ export function LeavePage() {
 
             {/* Mentor Review Panel */}
             {canMentorReview && (
-              <div className="rounded-xl border border-[#FBCFE8] bg-[#FDF2F8] p-3.5 space-y-2.5">
+              <div className="rounded-xl border border-[#FBCFE8] bg-[#FDF2F8] p-3.5 space-y-3">
                 <div className="font-semibold text-[#9D174D]">การพิจารณาของพี่เลี้ยงสถานประกอบการ</div>
+                {mentorReviewError && (
+                  <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[#B91C1C] flex items-center gap-2">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span>{mentorReviewError}</span>
+                  </div>
+                )}
                 <textarea
                   rows={2}
                   value={mentorNote}
-                  onChange={(e) => setMentorNote(e.target.value)}
-                  placeholder="ระบุเหตุผล หมายเหตุ หรือข้อมูลเพิ่มเติมที่ต้องการ..."
+                  onChange={(e) => {
+                    setMentorNote(e.target.value);
+                    if (mentorReviewError) setMentorReviewError(null);
+                  }}
+                  placeholder="พิมพ์ข้อความตอบกลับด้วยตนเอง (บังคับระบุเหตุผลกรณีไม่อนุมัติหรือขอข้อมูลเพิ่มเติม)..."
                   className="w-full rounded-lg border border-[#F9A8D4] px-3 py-2 text-xs bg-white"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
+                  <div className="flex items-center gap-2 min-w-0">
                     <input
                       ref={mentorFileRef}
                       type="file"
@@ -1738,35 +2076,48 @@ export function LeavePage() {
                     <button
                       type="button"
                       onClick={() => mentorFileRef.current?.click()}
-                      className="inline-flex items-center gap-1 text-[#9D174D] hover:underline font-medium cursor-pointer"
+                      className="inline-flex items-center gap-1 text-[#9D174D] hover:underline font-medium cursor-pointer truncate max-w-[200px]"
                     >
-                      <Paperclip size={13} /> {mentorFile ? mentorFile.name : 'แนบเอกสารประกอบ (ไม่บังคับ)'}
+                      <Paperclip size={13} className="shrink-0" /> {mentorFile ? mentorFile.name : 'แนบรูป/เอกสาร (ไม่บังคับ)'}
                     </button>
+                    {mentorFile && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMentorFile(null);
+                          if (mentorFileRef.current) mentorFileRef.current.value = '';
+                        }}
+                        className="text-[#DC2626] hover:underline font-semibold cursor-pointer shrink-0"
+                        aria-label="ลบไฟล์แนบ"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
                       disabled={actionBusy}
                       onClick={() => handleMentorDecision('approved')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white font-semibold cursor-pointer"
+                      className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white font-semibold cursor-pointer"
                     >
-                      <Check size={14} /> อนุมัติ
+                      {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} อนุมัติใบลา
                     </button>
                     <button
                       type="button"
                       disabled={actionBusy}
                       onClick={() => handleMentorDecision('revision_requested')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white font-semibold cursor-pointer"
+                      className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] disabled:opacity-60 text-white font-semibold cursor-pointer"
                     >
-                      <Info size={14} /> ขอข้อมูลเพิ่ม
+                      {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <Info size={14} />} ขอข้อมูลเพิ่มเติม
                     </button>
                     <button
                       type="button"
                       disabled={actionBusy}
                       onClick={() => handleMentorDecision('rejected')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white font-semibold cursor-pointer"
+                      className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-60 text-white font-semibold cursor-pointer"
                     >
-                      <XCircle size={14} /> ไม่อนุมัติ
+                      {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <XCircle size={14} />} ไม่อนุมัติใบลา
                     </button>
                   </div>
                 </div>
@@ -1821,7 +2172,7 @@ export function LeavePage() {
                       >
                         <div className="flex items-center justify-between gap-2 mb-1">
                           <span className="font-semibold text-[#172033]">
-                            {sender?.fullName ?? 'ผู้ใช้งาน'} ({m.senderRole})
+                            {sender?.fullName ?? 'ผู้ใช้งาน'} ({getRoleLabelThai(m.senderRole)})
                           </span>
                           <span className="text-[10px] text-[#64748B]">
                             {formatThaiDate(m.createdAt)} {formatThaiTime(m.createdAt)}
@@ -1829,16 +2180,33 @@ export function LeavePage() {
                         </div>
                         <p className="text-[#334155] whitespace-pre-wrap">{m.body}</p>
                         {m.attachmentPath && (
-                          <div className="mt-1.5">
+                          <div className="mt-1.5 flex flex-wrap items-center gap-3">
                             {signedMsgUrls[m.id] ? (
-                              <a
-                                href={signedMsgUrls[m.id]}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-[#2563EB] font-medium hover:underline"
-                              >
-                                <Paperclip size={12} /> {m.attachmentName || 'ดาวน์โหลดไฟล์แนบ'}
-                              </a>
+                              <>
+                                {((m.attachmentMime || '').startsWith('image/') ||
+                                  /\.(jpg|jpeg|png|webp)$/i.test(m.attachmentName || m.attachmentPath)) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLightbox({
+                                        url: signedMsgUrls[m.id],
+                                        title: m.attachmentName || 'รูปภาพแนบเพิ่มเติม',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-[#DB2777] font-medium hover:underline cursor-pointer"
+                                  >
+                                    <ZoomIn size={12} /> ขยายรูปภาพ
+                                  </button>
+                                )}
+                                <a
+                                  href={signedMsgUrls[m.id]}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-[#2563EB] font-medium hover:underline"
+                                >
+                                  <Paperclip size={12} /> {m.attachmentName || 'ดาวน์โหลดไฟล์แนบ'}
+                                </a>
+                              </>
                             ) : (
                               <span className="text-[#64748B]">ไฟล์แนบ: {m.attachmentName}</span>
                             )}
@@ -1943,6 +2311,182 @@ export function LeavePage() {
         )}
       </Modal>
 
+      {/* KPI / Pending Approval Queue Modal */}
+      <Modal
+        open={Boolean(kpiModal)}
+        title={kpiModal ? KPI_MODAL_TITLES[kpiModal].title : ''}
+        onClose={closeKpiModal}
+        maxWidth="max-w-2xl"
+      >
+        {kpiModal && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E6EAF2]">
+              <p className="text-[#5B677D]">{KPI_MODAL_TITLES[kpiModal].subtitle}</p>
+              <div className="flex items-center gap-2">
+                {kpiModal === 'submitted' && (
+                  <button
+                    type="button"
+                    onClick={() => setPendingSort((s) => (s === 'oldest' ? 'newest' : 'oldest'))}
+                    className="px-2.5 py-1 rounded-lg border border-[#E6EAF2] bg-[#F8FAFC] hover:bg-[#EFF6FF] text-[#172033] font-medium cursor-pointer"
+                  >
+                    เรียง: {pendingSort === 'oldest' ? 'ส่งก่อนขึ้นก่อน' : 'ส่งล่าสุดขึ้นก่อน'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleRefresh}
+                  disabled={isRefreshing}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-[#334155] font-medium cursor-pointer"
+                >
+                  <RefreshCw size={12} className={isRefreshing ? 'animate-spin' : ''} /> รีเฟรช
+                </button>
+              </div>
+            </div>
+
+            {(kpiModal === 'days' || kpiModal === 'hours') && (
+              <div className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#1E40AF]">
+                  <span>
+                    ยอดรวมเฉพาะใบลาที่อนุมัติแล้ว: {kpiStats.totalDays} วัน ({kpiStats.totalHours} ชั่วโมง)
+                  </span>
+                  <span className="text-[11px] font-normal">เดือนนี้ {kpiStats.monthApprovedDays} วัน</span>
+                </div>
+                <p className="text-[11px] text-[#1E40AF]/80">
+                  * ไม่นับใบลาที่รออนุมัติ ({kpiStats.pending} รายการ) ไม่อนุมัติ หรือยกเลิก และไม่นำชั่วโมงลาไปนับรวมเป็นชั่วโมงปฏิบัติงานจริง
+                </p>
+                {approvedBreakdownByStudent.length > 0 && (
+                  <div className="overflow-x-auto pt-1">
+                    <table className="w-full text-left bg-white rounded-lg border border-[#DBEAFE] overflow-hidden">
+                      <thead className="bg-[#F8FAFC] text-[#5B677D]">
+                        <tr>
+                          <th className="py-1.5 px-3 font-semibold">นักศึกษา</th>
+                          <th className="py-1.5 px-2 font-semibold text-right">จำนวนใบลา</th>
+                          <th className="py-1.5 px-2 font-semibold text-right">วันลาสะสม</th>
+                          <th className="py-1.5 px-3 font-semibold text-right">ชั่วโมงลาสะสม</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#F1F5F9]">
+                        {approvedBreakdownByStudent.map((row) => {
+                          const st = getProfileById(row.studentId);
+                          return (
+                            <tr key={row.studentId}>
+                              <td className="py-1.5 px-3 font-medium text-[#172033]">
+                                {st?.fullName ?? 'นักศึกษา'} {st?.studyGroup ? `(${st.studyGroup})` : ''}
+                              </td>
+                              <td className="py-1.5 px-2 text-right">{row.count}</td>
+                              <td className="py-1.5 px-2 text-right font-semibold text-[#2563EB]">{row.days}</td>
+                              <td className="py-1.5 px-3 text-right font-semibold text-[#7E22CE]">{row.hours}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {kpiModalRecords.length === 0 ? (
+              <div className="py-10 text-center text-[#64748B] bg-[#F8FAFC] rounded-xl border border-[#E6EAF2]">
+                ไม่มีรายการใบลาในหมวดนี้
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[55vh] overflow-y-auto pr-1">
+                {kpiModalRecords.map((lv) => {
+                  const st = getProfileById(lv.studentId);
+                  const mMatch = getActiveMentorMatch(lv.studentId);
+                  const typeMeta = LEAVE_TYPE_META[lv.leaveType] ?? LEAVE_TYPE_META.other;
+                  const effStatus = getEffectiveLeaveStatus(lv);
+                  const statusMeta = LEAVE_STATUS_META[effStatus] ?? { label: effStatus, tone: 'gray' as const };
+                  const metrics = getLeaveDaysDisplay(lv, getScheduledDailyHours(mMatch));
+                  return (
+                    <button
+                      key={lv.id}
+                      type="button"
+                      onClick={() => openLeaveDetail(lv.id)}
+                      className="w-full text-left rounded-xl border border-[#E6EAF2] hover:border-[#93C5FD] hover:bg-[#F8FAFC] p-3.5 transition-all cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex items-start gap-2.5">
+                        <UserAvatar src={st?.avatarUrl} name={st?.fullName ?? 'นักศึกษา'} size="sm" />
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[#172033]">{st?.fullName ?? 'นักศึกษา'}</span>
+                            {st?.studentCode && (
+                              <span className="text-[10px] text-[#475569] bg-[#F1F5F9] px-1.5 py-0.5 rounded">
+                                {st.studentCode}
+                              </span>
+                            )}
+                            {st?.studyGroup && (
+                              <span className="text-[10px] text-[#475569] bg-[#F1F5F9] px-1.5 py-0.5 rounded">
+                                {st.studyGroup}
+                              </span>
+                            )}
+                            <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${typeMeta.badgeClass}`}>
+                              {typeMeta.label}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#475569] flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>
+                              {formatThaiDate(lv.startDate)}
+                              {lv.endDate !== lv.startDate ? ` – ${formatThaiDate(lv.endDate)}` : ''}
+                            </span>
+                            <span>{LEAVE_DURATION_LABELS[lv.durationType]}</span>
+                            <span className="font-medium text-[#172033]">
+                              {metrics.days} วัน ({metrics.hours} ชม.)
+                            </span>
+                            {lv.evidencePath && (
+                              <span className="inline-flex items-center gap-0.5 text-[#2563EB]">
+                                <Paperclip size={11} /> มีหลักฐาน
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#64748B] line-clamp-1">{lv.reason}</p>
+                          <div className="text-[10px] text-[#94A3B8]">
+                            ยื่นเมื่อ {formatThaiDate(lv.createdAt)} {formatThaiTime(lv.createdAt)} น.
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex sm:flex-col items-center sm:items-end justify-between gap-1.5 shrink-0">
+                        <StatusText tone={statusMeta.tone} label={statusMeta.label} />
+                        <span className="text-[11px] font-semibold text-[#2563EB]">
+                          {isMentor && lv.mentorStatus === 'submitted' ? 'เปิดพิจารณา →' : 'ดูรายละเอียด →'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Evidence Image Zoom Lightbox Modal */}
+      <Modal
+        open={Boolean(lightbox)}
+        title={lightbox?.title ?? 'หลักฐานประกอบการลา'}
+        onClose={() => setLightbox(null)}
+        maxWidth="max-w-4xl"
+      >
+        {lightbox && (
+          <div className="space-y-3">
+            <div className="bg-[#0F172A]/95 rounded-xl p-2 flex items-center justify-center max-h-[75vh] overflow-auto">
+              <img src={lightbox.url} alt={lightbox.title} className="max-h-[70vh] w-auto object-contain rounded" />
+            </div>
+            <div className="flex justify-end gap-2">
+              <a
+                href={lightbox.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold"
+              >
+                <Download size={14} /> เปิด/ดาวน์โหลดไฟล์ต้นฉบับ
+              </a>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       {/* Print-Only A4 Leave Slip */}
       {activeLeave && (
         <div className="hidden print:block p-8 text-[#0F172A] bg-white max-w-[210mm] mx-auto space-y-6">
@@ -1955,10 +2499,16 @@ export function LeavePage() {
               <strong>ชื่อ-สกุลนักศึกษา:</strong> {activeLeaveStudent?.fullName ?? '—'}
             </div>
             <div>
-              <strong>กลุ่มเรียน:</strong> {activeLeaveStudent?.studyGroup ?? '—'}
+              <strong>รหัสนักศึกษา:</strong> {activeLeaveStudent?.studentCode ?? '—'}
+            </div>
+            <div>
+              <strong>กลุ่มเรียน / สาขาวิชา:</strong> {activeLeaveStudent?.studyGroup ?? '—'} / {activeLeaveStudent?.department ?? '—'}
             </div>
             <div>
               <strong>สถานประกอบการ:</strong> {activeLeaveCompanyName || '—'}
+            </div>
+            <div>
+              <strong>วันและเวลาที่ยื่นใบลา:</strong> {formatThaiDate(activeLeave.createdAt)} {formatThaiTime(activeLeave.createdAt)} น.
             </div>
             <div>
               <strong>ประเภทการลา:</strong>{' '}

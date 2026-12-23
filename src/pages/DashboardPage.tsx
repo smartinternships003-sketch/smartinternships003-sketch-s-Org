@@ -317,16 +317,21 @@ export function DashboardPage() {
     const myPendingMatches = matchRequests.filter((r) => r.matchType === 'mentor_student' && r.status === 'pending').length;
     const pendingLogs = dailyLogs.filter((l) => l.status === 'submitted').length;
     const pendingTasks = taskAssignments.filter((ta) => ta.status === 'submitted').length;
-    const pendingLeaves = leaves.filter((lv) => lv.mentorStatus === 'submitted').length;
+    const pendingLeaves = leaves.filter(
+      (lv) =>
+        !lv.isCancelled &&
+        lv.mentorStatus === 'submitted' &&
+        (lv.mentorId === currentUser.id || getActiveMentorMatch(lv.studentId)?.mentorId === currentUser.id)
+    ).length;
 
     return (
       <div className="space-y-6">
         <RoleBanner user={currentUser} actionTo="/tasks" actionLabel="มอบหมายงานใหม่" />
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <KpiCard label="คำขอจับคู่รออนุมัติ" value={`${myPendingMatches}`} sub="ระบบจับคู่พี่เลี้ยง" accent="pink" />
-          <KpiCard label="บันทึกประจำวันรอตรวจ" value={`${pendingLogs}`} sub="พร้อมลงนามรับรอง" accent="blue" />
-          <KpiCard label="งานที่นักศึกษาส่งแล้ว" value={`${pendingTasks}`} sub="รอให้คะแนน" accent="blue" />
-          <KpiCard label="ใบลารอพิจารณา" value={`${pendingLeaves}`} sub="แจ้งครูนิเทศอัตโนมัติ" accent="pink" />
+          <KpiCard label="คำขอจับคู่รออนุมัติ" value={`${myPendingMatches}`} sub="ระบบจับคู่พี่เลี้ยง" accent="pink" to="/matching" />
+          <KpiCard label="บันทึกประจำวันรอตรวจ" value={`${pendingLogs}`} sub="พร้อมลงนามรับรอง" accent="blue" to="/logs" />
+          <KpiCard label="งานที่นักศึกษาส่งแล้ว" value={`${pendingTasks}`} sub="รอให้คะแนน" accent="blue" to="/tasks" />
+          <KpiCard label="ใบลารอพิจารณา" value={`${pendingLeaves}`} sub="คลิกเพื่อเปิดรายการรออนุมัติ" accent="pink" to="/leave?view=pending" />
         </div>
 
         <QuickActionsGrid
@@ -345,16 +350,22 @@ export function DashboardPage() {
   if (currentUser.role === 'teacher') {
     const supervisedCount = profiles.filter((p) => p.role === 'student' && getActiveTeacherMatch(p.id)?.teacherId === currentUser.id).length;
     const upcomingVisits = supervisions.filter((s) => s.teacherId === currentUser.id && !s.completedAt).length;
-    const unackLeaves = leaves.filter((l) => !l.teacherAcknowledged).length;
+    const unackLeaves = leaves.filter(
+      (l) =>
+        !l.isCancelled &&
+        l.mentorStatus === 'approved' &&
+        !l.teacherAcknowledged &&
+        (l.teacherId === currentUser.id || getActiveTeacherMatch(l.studentId)?.teacherId === currentUser.id)
+    ).length;
 
     return (
       <div className="space-y-6">
         <RoleBanner user={currentUser} actionTo="/supervision" actionLabel="นัดหมายนิเทศ" />
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <KpiCard label="นักศึกษาในความดูแล" value={`${supervisedCount}`} sub={activeRound?.name ?? 'ยังไม่มีรอบฝึกงาน'} accent="blue" />
-          <KpiCard label="กำหนดนิเทศที่รออยู่" value={`${upcomingVisits}`} sub="ออนไลน์และเข้าพบ" accent="pink" />
-          <KpiCard label="ใบลารอรับทราบ" value={`${unackLeaves}`} sub="อัปเดตในปฏิทิน" accent="blue" />
-          <KpiCard label="เกณฑ์ประเมินครูนิเทศ" value="100" sub="คะแนนเต็ม" accent="pink" />
+          <KpiCard label="นักศึกษาในความดูแล" value={`${supervisedCount}`} sub={activeRound?.name ?? 'ยังไม่มีรอบฝึกงาน'} accent="blue" to="/matching" />
+          <KpiCard label="กำหนดนิเทศที่รออยู่" value={`${upcomingVisits}`} sub="ออนไลน์และเข้าพบ" accent="pink" to="/supervision" />
+          <KpiCard label="ใบลารอรับทราบ" value={`${unackLeaves}`} sub="คลิกเพื่อดูและรับทราบ" accent="blue" to="/leave?view=teacher_ack" />
+          <KpiCard label="เกณฑ์ประเมินครูนิเทศ" value="100" sub="คะแนนเต็ม" accent="pink" to="/evaluation" />
         </div>
 
         <QuickActionsGrid
@@ -476,14 +487,16 @@ function KpiCard({
   value,
   sub,
   accent,
+  to,
 }: {
   label: string;
   value: string;
   sub: string;
   accent: 'blue' | 'pink';
+  to?: string;
 }) {
-  return (
-    <div className="bg-white rounded-xl border border-[#E6EAF2] p-4 sm:p-5">
+  const inner = (
+    <>
       <p className="text-xs font-medium text-[#5B677D]">{label}</p>
       <p
         className={`text-2xl sm:text-3xl font-bold mt-1.5 font-mono tabular-nums ${
@@ -493,8 +506,19 @@ function KpiCard({
         {value}
       </p>
       <p className="text-xs text-[#7A869A] mt-1">{sub}</p>
-    </div>
+    </>
   );
+  if (to) {
+    return (
+      <Link
+        to={to}
+        className="block bg-white rounded-xl border border-[#E6EAF2] hover:border-[#93C5FD] hover:shadow-sm p-4 sm:p-5 transition-all cursor-pointer"
+      >
+        {inner}
+      </Link>
+    );
+  }
+  return <div className="bg-white rounded-xl border border-[#E6EAF2] p-4 sm:p-5">{inner}</div>;
 }
 
 function QuickActionsGrid({
