@@ -42,6 +42,7 @@ const MIGRATION_FILES = [
   'supabase/migrations/0013_leave_management_upgrade.sql',
   'supabase/migrations/0014_smart_attendance_offsite_missions_schedule.sql',
   'supabase/migrations/0015_leave_approval_flow_and_notifications.sql',
+  'supabase/migrations/0016_leave_cancellation_requests.sql',
 ];
 
 class ErrorBoundary extends React.Component<

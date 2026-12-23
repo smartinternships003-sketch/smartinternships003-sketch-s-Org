@@ -22,6 +22,7 @@ import type {
   EvaluationCriterion,
   EvaluationRecord,
   InternshipRound,
+  LeaveCancellationRequest,
   LeaveMessage,
   LeaveRequest,
   LeaveStatusHistoryItem,
@@ -113,6 +114,7 @@ interface AppContextValue {
   tasks: TaskItem[];
   taskAssignments: TaskAssignment[];
   leaves: LeaveRequest[];
+  leaveCancellationRequests: LeaveCancellationRequest[];
   leaveMessages: LeaveMessage[];
   leaveHistory: LeaveStatusHistoryItem[];
   evalCriteria: EvaluationCriterion[];
@@ -336,6 +338,20 @@ interface AppContextValue {
     file?: File | null
   ) => Promise<{ ok: boolean; error?: string }>;
   teacherAcknowledgeLeave: (leaveId: string, comment?: string) => Promise<{ ok: boolean; error?: string }>;
+  requestLeaveCancellation: (
+    leaveId: string,
+    payload?: { reason?: string; file?: File | null }
+  ) => Promise<{ ok: boolean; cancelRequestId?: string; error?: string }>;
+  mentorReviewLeaveCancellation: (
+    cancelRequestId: string,
+    decision: 'approved' | 'rejected',
+    note: string,
+    file?: File | null
+  ) => Promise<{ ok: boolean; error?: string }>;
+  teacherAcknowledgeLeaveCancellation: (
+    cancelRequestId: string,
+    comment?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   addLeaveMessage: (leaveId: string, body: string, file?: File | null) => Promise<{ ok: boolean; error?: string }>;
 
   // Evaluation
@@ -438,6 +454,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [taskAssignments, setTaskAssignments] = useState<TaskAssignment[]>([]);
   const [leaves, setLeaves] = useState<LeaveRequest[]>([]);
+  const [leaveCancellationRequests, setLeaveCancellationRequests] = useState<LeaveCancellationRequest[]>([]);
   const [leaveMessages, setLeaveMessages] = useState<LeaveMessage[]>([]);
   const [leaveHistory, setLeaveHistory] = useState<LeaveStatusHistoryItem[]>([]);
   const [evalCriteria, setEvalCriteria] = useState<EvaluationCriterion[]>([]);
@@ -527,6 +544,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTasks([]);
     setTaskAssignments([]);
     setLeaves([]);
+    setLeaveCancellationRequests([]);
     setLeaveMessages([]);
     setLeaveHistory([]);
     setEvalCriteria([]);
@@ -1175,6 +1193,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           teacherComment: lv.teacher_comment ? String(lv.teacher_comment) : undefined,
           isCancelled: Boolean(lv.is_cancelled),
           cancelledAt: lv.cancelled_at ? String(lv.cancelled_at) : undefined,
+          cancelRequestStatus: (lv.cancel_request_status as LeaveRequest['cancelRequestStatus']) ?? (lv.is_cancelled ? 'approved' : 'none'),
+          activeCancelRequestId: lv.active_cancel_request_id ? String(lv.active_cancel_request_id) : undefined,
           hasAttendanceConflict: Boolean(lv.has_attendance_conflict),
           conflictNote: lv.conflict_note ? String(lv.conflict_note) : undefined,
           createdAt: String(lv.created_at),
@@ -1213,6 +1233,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             newStatus: h.new_status ? String(h.new_status) : undefined,
             note: h.note ? String(h.note) : undefined,
             createdAt: String(h.created_at),
+          }))
+        );
+      }
+
+      // Load optional leave_cancellation_requests gracefully (works even before 0016 is run)
+      const leaveCancelRes = await supabase
+        .from('leave_cancellation_requests')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (!leaveCancelRes.error) {
+        setLeaveCancellationRequests(
+          (leaveCancelRes.data ?? []).map((c: Record<string, unknown>) => ({
+            id: String(c.id),
+            leaveId: String(c.leave_id),
+            studentId: String(c.student_id),
+            mentorId: c.mentor_id ? String(c.mentor_id) : undefined,
+            teacherId: c.teacher_id ? String(c.teacher_id) : undefined,
+            originalMentorStatus: String(c.original_mentor_status ?? 'submitted'),
+            reason: c.reason ? String(c.reason) : undefined,
+            evidencePath: c.evidence_path ? String(c.evidence_path) : undefined,
+            evidenceName: c.evidence_name ? String(c.evidence_name) : undefined,
+            evidenceMime: c.evidence_mime ? String(c.evidence_mime) : undefined,
+            evidenceSize: c.evidence_size ? Number(c.evidence_size) : undefined,
+            status: (c.status as LeaveCancellationRequest['status']) ?? 'pending',
+            reviewerId: c.reviewer_id ? String(c.reviewer_id) : undefined,
+            reviewNote: c.review_note ? String(c.review_note) : undefined,
+            reviewAttachmentPath: c.review_attachment_path ? String(c.review_attachment_path) : undefined,
+            reviewAttachmentName: c.review_attachment_name ? String(c.review_attachment_name) : undefined,
+            reviewAttachmentMime: c.review_attachment_mime ? String(c.review_attachment_mime) : undefined,
+            reviewAttachmentSize: c.review_attachment_size ? Number(c.review_attachment_size) : undefined,
+            reviewedAt: c.reviewed_at ? String(c.reviewed_at) : undefined,
+            teacherAcknowledged: Boolean(c.teacher_acknowledged),
+            teacherAcknowledgedAt: c.teacher_acknowledged_at ? String(c.teacher_acknowledged_at) : undefined,
+            teacherComment: c.teacher_comment ? String(c.teacher_comment) : undefined,
+            createdAt: String(c.created_at),
+            updatedAt: String(c.updated_at ?? c.created_at),
           }))
         );
       }
@@ -1564,6 +1620,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_status_history' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_cancellation_requests' }, () => {
         refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
@@ -3398,6 +3457,114 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
+  const requestLeaveCancellation = useCallback(
+    async (
+      leaveId: string,
+      payload?: { reason?: string; file?: File | null }
+    ): Promise<{ ok: boolean; cancelRequestId?: string; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      let evPath: string | null = null;
+      let evName: string | null = null;
+      let evMime: string | null = null;
+      let evSize: number | null = null;
+      if (payload?.file) {
+        const up = await uploadLeaveEvidenceFile(payload.file);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        evPath = up.path;
+        evName = up.name;
+        evMime = up.mime;
+        evSize = up.size;
+      }
+      const { data, error } = await client.rpc('request_leave_cancellation_secure', {
+        p_leave_id: leaveId,
+        p_reason: nullableText(payload?.reason),
+        p_evidence_path: evPath,
+        p_evidence_name: evName,
+        p_evidence_mime: evMime,
+        p_evidence_size: evSize,
+      });
+      if (error) {
+        toast('error', 'ส่งคำขอยกเลิกใบลาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ส่งคำขอยกเลิกใบลาแล้ว', 'ระบบส่งแจ้งเตือนไปยังพี่เลี้ยงและครูนิเทศเพื่อพิจารณาแล้ว');
+      return { ok: true, cancelRequestId: data ? String(data) : undefined };
+    },
+    [refreshAllData, requireClient, toast, uploadLeaveEvidenceFile]
+  );
+
+  const mentorReviewLeaveCancellation = useCallback(
+    async (
+      cancelRequestId: string,
+      decision: 'approved' | 'rejected',
+      note: string,
+      file?: File | null
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      let attPath: string | null = null;
+      let attName: string | null = null;
+      let attMime: string | null = null;
+      let attSize: number | null = null;
+      if (file) {
+        const up = await uploadLeaveEvidenceFile(file);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดไฟล์แนบไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        attPath = up.path;
+        attName = up.name;
+        attMime = up.mime;
+        attSize = up.size;
+      }
+      const { error } = await client.rpc('mentor_review_leave_cancellation_secure', {
+        p_cancel_request_id: cancelRequestId,
+        p_decision: decision,
+        p_note: nullableText(note),
+        p_attachment_path: attPath,
+        p_attachment_name: attName,
+        p_attachment_mime: attMime,
+        p_attachment_size: attSize,
+      });
+      if (error) {
+        toast('error', 'พิจารณาคำขอยกเลิกไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast(
+        'success',
+        decision === 'approved' ? 'อนุมัติการยกเลิกใบลาแล้ว' : 'ไม่อนุมัติคำขอยกเลิกใบลา',
+        decision === 'approved' ? 'อัปเดตปฏิทินและยอดวันลาสะสมอัตโนมัติแล้ว' : 'ใบลากลับไปใช้สถานะเดิมแล้ว'
+      );
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast, uploadLeaveEvidenceFile]
+  );
+
+  const teacherAcknowledgeLeaveCancellation = useCallback(
+    async (cancelRequestId: string, comment?: string): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('teacher_acknowledge_leave_cancellation_secure', {
+        p_cancel_request_id: cancelRequestId,
+        p_comment: nullableText(comment),
+      });
+      if (error) {
+        toast('error', 'บันทึกรับทราบไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ครูนิเทศรับทราบคำขอยกเลิกใบลาแล้ว');
+      return { ok: true };
+    },
+    [refreshAllData, requireClient, toast]
+  );
+
   const addLeaveMessage = useCallback(
     async (leaveId: string, body: string, file?: File | null): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
@@ -3967,6 +4134,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         tasks,
         taskAssignments,
         leaves,
+        leaveCancellationRequests,
         leaveMessages,
         leaveHistory,
         evalCriteria,
@@ -4050,6 +4218,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateOrCancelLeave,
         mentorReviewLeave,
         teacherAcknowledgeLeave,
+        requestLeaveCancellation,
+        mentorReviewLeaveCancellation,
+        teacherAcknowledgeLeaveCancellation,
         addLeaveMessage,
         saveEvaluation,
         markAllNotificationsRead,

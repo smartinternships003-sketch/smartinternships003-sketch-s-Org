@@ -432,9 +432,38 @@ export interface LeaveRequest {
   teacherComment?: string;
   isCancelled?: boolean;
   cancelledAt?: string;
+  cancelRequestStatus?: 'none' | 'pending' | 'approved' | 'rejected';
+  activeCancelRequestId?: string;
   hasAttendanceConflict?: boolean;
   conflictNote?: string;
   createdAt: string;
+}
+
+export interface LeaveCancellationRequest {
+  id: string;
+  leaveId: string;
+  studentId: string;
+  mentorId?: string;
+  teacherId?: string;
+  originalMentorStatus: string;
+  reason?: string;
+  evidencePath?: string;
+  evidenceName?: string;
+  evidenceMime?: string;
+  evidenceSize?: number;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewerId?: string;
+  reviewNote?: string;
+  reviewAttachmentPath?: string;
+  reviewAttachmentName?: string;
+  reviewAttachmentMime?: string;
+  reviewAttachmentSize?: number;
+  reviewedAt?: string;
+  teacherAcknowledged: boolean;
+  teacherAcknowledgedAt?: string;
+  teacherComment?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface LeaveMessage {

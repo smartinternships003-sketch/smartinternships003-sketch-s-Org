@@ -65,12 +65,14 @@ export const LEAVE_STATUS_META: Record<
   string,
   { label: string; tone: 'green' | 'amber' | 'red' | 'blue' | 'pink' | 'gray' }
 > = {
-  submitted: { label: 'รออนุมัติ', tone: 'amber' },
-  approved: { label: 'อนุมัติแล้ว', tone: 'green' },
-  rejected: { label: 'ไม่อนุมัติ', tone: 'red' },
+  submitted: { label: 'รออนุมัติใบลา', tone: 'amber' },
+  approved: { label: 'อนุมัติใบลาแล้ว', tone: 'green' },
+  rejected: { label: 'ไม่อนุมัติใบลา', tone: 'red' },
   revision_requested: { label: 'รอข้อมูลเพิ่มเติม', tone: 'pink' },
+  cancel_pending: { label: 'รออนุมัติการยกเลิก', tone: 'amber' },
+  cancel_rejected: { label: 'ไม่อนุมัติคำขอยกเลิก', tone: 'red' },
   draft: { label: 'ฉบับร่าง', tone: 'gray' },
-  cancelled: { label: 'ยกเลิกแล้ว', tone: 'gray' },
+  cancelled: { label: 'ยกเลิกใบลาแล้ว', tone: 'gray' },
 };
 
 export function getScheduledDailyHours(match?: MentorMatch): number {
@@ -361,13 +363,37 @@ export function resolveCalendarDayInfo(params: {
 
   // 2. Approved leave (no attendance record)
   if (approvedLeave) {
+    if (approvedLeave.cancelRequestStatus === 'pending') {
+      badges.push('รอยกเลิกใบลา');
+    }
     if (approvedLeave.durationType !== 'full_day') {
       return {
         status: 'incomplete',
-        label: approvedLeave.durationType === 'half_day_morning' ? 'ลาครึ่งเช้า' : 'ลาครึ่งบ่าย',
+        label:
+          approvedLeave.cancelRequestStatus === 'pending'
+            ? 'รอยกเลิก (ครึ่งวัน)'
+            : approvedLeave.durationType === 'half_day_morning'
+            ? 'ลาครึ่งเช้า'
+            : 'ลาครึ่งบ่าย',
         badges,
-        cellClass: 'bg-[#FFEDD5] border-[#FB923C]',
-        textClass: 'text-[#C2410C]',
+        cellClass:
+          approvedLeave.cancelRequestStatus === 'pending'
+            ? 'bg-[#FEFCE8] border-[#FDE047]'
+            : 'bg-[#FFEDD5] border-[#FB923C]',
+        textClass:
+          approvedLeave.cancelRequestStatus === 'pending' ? 'text-[#A16207]' : 'text-[#C2410C]',
+        leave: approvedLeave,
+        specialDay: sched.specialDay,
+        isHoliday: sched.isHoliday,
+      };
+    }
+    if (approvedLeave.cancelRequestStatus === 'pending') {
+      return {
+        status: 'pending_attendance',
+        label: 'รอยกเลิกใบลา',
+        badges,
+        cellClass: 'bg-[#FEFCE8] border-[#FDE047]',
+        textClass: 'text-[#A16207]',
         leave: approvedLeave,
         specialDay: sched.specialDay,
         isHoliday: sched.isHoliday,
@@ -399,9 +425,14 @@ export function resolveCalendarDayInfo(params: {
 
   // 3. Pending leave
   if (pendingLeave) {
+    const isPendingCancel = pendingLeave.cancelRequestStatus === 'pending';
     return {
       status: 'pending_attendance',
-      label: pendingLeave.mentorStatus === 'revision_requested' ? 'รอข้อมูลใบลา' : 'ลารออนุมัติ',
+      label: isPendingCancel
+        ? 'รอยกเลิกใบลา'
+        : pendingLeave.mentorStatus === 'revision_requested'
+        ? 'รอข้อมูลใบลา'
+        : 'ลารออนุมัติ',
       badges,
       cellClass: 'bg-[#FEFCE8] border-[#FDE047]',
       textClass: 'text-[#A16207]',
