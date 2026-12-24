@@ -1134,13 +1134,17 @@ export function LeavePage() {
   };
 
   const handleTeacherCancelAck = async () => {
-    if (!activeCancelRequest || actionBusy) return;
+    if (!activeCancelRequest || !activeLeave || actionBusy) return;
     setActionBusy(true);
     try {
-      await teacherAcknowledgeLeaveCancellation(
+      const res = await teacherAcknowledgeLeaveCancellation(
         activeCancelRequest.id,
         teacherCancelComment.trim() || undefined
       );
+      if (res.ok) {
+        setTeacherCancelComment('');
+        await fetchDirectCancelForLeave(activeLeave.id);
+      }
     } finally {
       setActionBusy(false);
     }
