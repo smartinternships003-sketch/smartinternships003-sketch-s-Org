@@ -414,6 +414,7 @@ export interface TaskSubmissionVersion {
   feedbackLinks: TaskLinkItem[];
   reviewedBy?: string;
   reviewedAt?: string;
+  reviewAction?: 'approved' | 'revision_requested' | 'info_requested';
   status: ReviewStatus;
 }
 
@@ -432,7 +433,15 @@ export interface TaskAssignment {
   id: string;
   taskId: string;
   studentId: string;
-  status: 'assigned' | 'in_progress' | 'submitted' | 'resubmitted' | 'revision_requested' | 'approved' | 'late';
+  status:
+    | 'assigned'
+    | 'in_progress'
+    | 'submitted'
+    | 'resubmitted'
+    | 'revision_requested'
+    | 'info_requested'
+    | 'approved'
+    | 'late';
   extendedDueAt?: string;
   latestScore?: number;
   versions: TaskSubmissionVersion[];

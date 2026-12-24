@@ -347,6 +347,26 @@ export function DashboardPage() {
       <div className="space-y-6">
         <RoleBanner user={currentUser} actionTo="/tasks" actionLabel="มอบหมายงานใหม่" />
 
+        {pendingTasks > 0 && (
+          <div className="rounded-xl border border-[#BFDBFE] bg-gradient-to-r from-[#EFF6FF] to-[#FDF2F8] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ClipboardList size={20} className="text-[#2563EB] shrink-0 mt-0.5" />
+              <div className="text-sm text-[#1E3A8A]">
+                <strong className="font-semibold">
+                  มีงานที่นักศึกษาส่งแล้วรอตรวจ {pendingTasks} รายการ
+                </strong>{' '}
+                — กดเพื่อเปิดดูผลงาน ตรวจงาน และให้คะแนนได้ทันที
+              </div>
+            </div>
+            <Link
+              to="/tasks?filter=submitted"
+              className="px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold whitespace-nowrap shrink-0 self-start sm:self-center shadow-xs"
+            >
+              ดูงานที่รอตรวจ ({pendingTasks})
+            </Link>
+          </div>
+        )}
+
         {pendingCancelLeaves.length > 0 && (
           <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -421,9 +441,34 @@ export function DashboardPage() {
         .map((c) => c.leaveId)
     );
 
+    const myTeacherTaskIds = new Set(tasks.filter((t) => t.mentorId === currentUser.id).map((t) => t.id));
+    const pendingTeacherTasks = taskAssignments.filter(
+      (ta) => myTeacherTaskIds.has(ta.taskId) && (ta.status === 'submitted' || ta.status === 'resubmitted')
+    ).length;
+
     return (
       <div className="space-y-6">
         <RoleBanner user={currentUser} actionTo="/supervision" actionLabel="นัดหมายนิเทศ" />
+
+        {pendingTeacherTasks > 0 && (
+          <div className="rounded-xl border border-[#FBCFE8] bg-gradient-to-r from-[#FDF2F8] to-[#EFF6FF] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ClipboardList size={20} className="text-[#DB2777] shrink-0 mt-0.5" />
+              <div className="text-sm text-[#831843]">
+                <strong className="font-semibold">
+                  มีงานนิเทศที่นักศึกษาส่งแล้วรอตรวจ {pendingTeacherTasks} รายการ
+                </strong>{' '}
+                — กดเพื่อเปิดดูผลงาน ตรวจงาน และให้คะแนน
+              </div>
+            </div>
+            <Link
+              to="/tasks?filter=submitted"
+              className="px-4 py-2 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs font-semibold whitespace-nowrap shrink-0 self-start sm:self-center shadow-xs"
+            >
+              ดูงานที่รอตรวจ ({pendingTeacherTasks})
+            </Link>
+          </div>
+        )}
 
         {unackCancelLeaveIds.size > 0 && (
           <div className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -445,8 +490,9 @@ export function DashboardPage() {
           </div>
         )}
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <KpiCard label="นักศึกษาในความดูแล" value={`${supervisedCount}`} sub={activeRound?.name ?? 'ยังไม่มีรอบฝึกงาน'} accent="blue" to="/matching" />
+          <KpiCard label="งานนิเทศรอตรวจ" value={`${pendingTeacherTasks}`} sub="คลิกเพื่อดูและให้คะแนน" accent="pink" to="/tasks?filter=submitted" />
           <KpiCard label="กำหนดนิเทศที่รออยู่" value={`${upcomingVisits}`} sub="ออนไลน์และเข้าพบ" accent="pink" to="/supervision" />
           <KpiCard label="ใบลารอรับทราบ" value={`${unackLeaves}`} sub="คลิกเพื่อดูและรับทราบ" accent="blue" to="/leave?view=teacher_ack" />
           <KpiCard label="เกณฑ์ประเมินครูนิเทศ" value="100" sub="คะแนนเต็ม" accent="pink" to="/evaluation" />

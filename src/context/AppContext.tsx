@@ -353,10 +353,25 @@ interface AppContextValue {
     requestedDueAt: string,
     reason: string
   ) => Promise<{ ok: boolean; error?: string }>;
+  updateTaskDetails: (
+    taskId: string,
+    payload: {
+      title: string;
+      description: string;
+      priority: TaskItem['priority'];
+      dueAt: string;
+      maxScore: number;
+      allowResubmission: boolean;
+      groupName?: string;
+      existingAttachments?: TaskAttachment[];
+      newFiles?: File[];
+      onProgress?: (percent: number, label: string) => void;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
   reviewTaskSubmission: (
     assignmentId: string,
-    status: 'approved' | 'revision_requested',
-    score: number,
+    status: 'approved' | 'revision_requested' | 'info_requested',
+    score: number | null,
     feedback: string,
     feedbackFiles?: File[],
     onProgress?: (percent: number, label: string) => void,
@@ -1260,6 +1275,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const versionsByAssignment = new Map<string, TaskSubmissionVersion[]>();
       if (tsRes.error) {
         console.warn('task_submissions fetch error:', tsRes.error.message);
+        setTasksLoadError((prev) =>
+          prev ? prev : `ไม่สามารถโหลดข้อมูลผลงานที่ส่งได้ (task_submissions): ${tsRes.error.message}`
+        );
       } else {
         (tsRes.data ?? []).forEach((s: Record<string, unknown>) => {
           const aid = String(s.assignment_id);
@@ -1267,6 +1285,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const feedbackAttachments = normalizeTaskAttachments(s.feedback_attachments);
           const submissionLinks = normalizeTaskLinks(s.submission_links, s.submission_url);
           const feedbackLinks = normalizeTaskLinks(s.feedback_links);
+          const raRaw = String(s.review_action ?? '').trim();
+          const reviewAction =
+            raRaw === 'approved' || raRaw === 'revision_requested' || raRaw === 'info_requested'
+              ? raRaw
+              : undefined;
           const arr = versionsByAssignment.get(aid) ?? [];
           arr.push({
             id: s.id ? String(s.id) : undefined,
@@ -1284,6 +1307,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             feedbackLinks,
             reviewedBy: s.reviewed_by ? String(s.reviewed_by) : undefined,
             reviewedAt: s.reviewed_at ? String(s.reviewed_at) : undefined,
+            reviewAction,
             status: (s.status as ReviewStatus) ?? 'submitted',
           });
           versionsByAssignment.set(aid, arr);
@@ -3626,11 +3650,73 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [currentUser, refreshAllData, requireClient, toast]
   );
 
+  const updateTaskDetails = useCallback(
+    async (
+      taskId: string,
+      payload: {
+        title: string;
+        description: string;
+        priority: TaskItem['priority'];
+        dueAt: string;
+        maxScore: number;
+        allowResubmission: boolean;
+        groupName?: string;
+        existingAttachments?: TaskAttachment[];
+        newFiles?: File[];
+        onProgress?: (percent: number, label: string) => void;
+      }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+
+      const existing = payload.existingAttachments ?? [];
+      const incoming = payload.newFiles ?? [];
+      if (existing.length + incoming.length > TASK_MAX_FILES) {
+        const msg = `สามารถแนบไฟล์ได้ไม่เกิน ${TASK_MAX_FILES} ไฟล์`;
+        toast('error', 'จำนวนไฟล์เกินกำหนด', msg);
+        return { ok: false, error: msg };
+      }
+
+      let finalAttachments: TaskAttachment[] = [...existing];
+      if (incoming.length > 0) {
+        const up = await uploadTaskFiles('task-attachments', incoming, payload.onProgress);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดไฟล์ประกอบไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        finalAttachments = [...finalAttachments, ...up.items];
+      }
+
+      payload.onProgress?.(90, 'กำลังบันทึกรายละเอียดงาน...');
+      const isoDue = payload.dueAt ? new Date(payload.dueAt).toISOString() : null;
+      const { error } = await client.rpc('update_task_details_secure', {
+        p_task_id: taskId,
+        p_title: payload.title.trim(),
+        p_description: payload.description.trim(),
+        p_priority: payload.priority,
+        p_due_at: isoDue,
+        p_max_score: payload.maxScore,
+        p_allow_resubmission: payload.allowResubmission,
+        p_group_name: nullableText(payload.groupName),
+        p_attachments: finalAttachments,
+      });
+      if (error) {
+        toast('error', 'แก้ไขรายละเอียดงานไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      payload.onProgress?.(100, 'บันทึกสำเร็จ');
+      await refreshAllData();
+      toast('success', 'อัปเดตรายละเอียดงานเรียบร้อยแล้ว', 'ระบบแจ้งเตือนนักศึกษาที่ได้รับมอบหมายแล้ว');
+      return { ok: true };
+    },
+    [currentUser, refreshAllData, requireClient, toast, uploadTaskFiles]
+  );
+
   const reviewTaskSubmission = useCallback(
     async (
       assignmentId: string,
-      status: 'approved' | 'revision_requested',
-      score: number,
+      status: 'approved' | 'revision_requested' | 'info_requested',
+      score: number | null,
       feedback: string,
       feedbackFiles?: File[],
       onProgress?: (percent: number, label: string) => void,
@@ -3670,7 +3756,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await refreshAllData();
       toast(
         'success',
-        status === 'approved' ? 'ตรวจผ่านและบันทึกคะแนนแล้ว' : 'ส่งกลับให้นักศึกษาแก้ไขแล้ว'
+        status === 'approved'
+          ? 'บันทึกผลตรวจและให้คะแนนเรียบร้อยแล้ว'
+          : status === 'info_requested'
+          ? 'ส่งคำขอข้อมูล/หลักฐานเพิ่มเติมให้นักศึกษาแล้ว'
+          : 'ส่งงานกลับให้นักศึกษาแก้ไขแล้ว'
       );
       return { ok: true };
     },
@@ -4682,6 +4772,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         markTaskInProgress,
         submitTaskVersion,
         requestTaskExtension,
+        updateTaskDetails,
         reviewTaskSubmission,
         reviewTaskExtension,
         getTaskFileSignedUrl,
