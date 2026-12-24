@@ -43,6 +43,15 @@ import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, PRIORITY_LABELS, formatThaiDate, formatThaiTime } from '../data/constants';
 import { TASK_MAX_FILES, TASK_MAX_UPLOAD_BYTES } from '../lib/supabase';
 import { Modal, PageHeader, StatusText } from '../components/ui/Common';
+import {
+  TaskAttachmentGallery,
+  TaskFilePreviewModal,
+  getAttachmentBucket,
+  makeSignedUrlKey,
+  type PreviewQueueItem,
+  type SignedUrlEntry,
+  type TaskBucket,
+} from '../components/tasks/TaskFilePreview';
 import type {
   TaskAssignment,
   TaskAttachment,
@@ -63,23 +72,28 @@ const ALLOWED_TASK_MIME = [
   'application/vnd.ms-powerpoint',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'text/plain',
+  'text/csv',
   'application/zip',
   'application/x-zip-compressed',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
 ];
 
 const ALLOWED_TASK_EXTS = [
   'jpg', 'jpeg', 'png', 'webp',
   'pdf',
   'doc', 'docx',
-  'xls', 'xlsx',
+  'xls', 'xlsx', 'csv',
   'ppt', 'pptx',
   'txt',
   'zip',
+  'mp4', 'webm', 'mov',
 ];
 
 const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp';
 const DOC_ACCEPT =
-  '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,application/zip,application/x-zip-compressed';
+  '.pdf,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.zip,.mp4,.webm,.mov,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,application/zip,application/x-zip-compressed,video/mp4,video/webm,video/quicktime';
 const ALL_TASK_ACCEPT = `${IMAGE_ACCEPT},${DOC_ACCEPT}`;
 
 const FORMAT_OPTIONS: Array<{ value: TaskSubmissionFormat; label: string }> = [
@@ -115,7 +129,7 @@ function validateTaskFile(file: File): string | null {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   if (file.type && ALLOWED_TASK_MIME.includes(file.type)) return null;
   if (ext && ALLOWED_TASK_EXTS.includes(ext)) return null;
-  return `ไม่รองรับชนิดไฟล์ "${file.name}" (รองรับ JPG, PNG, WEBP, PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, ZIP)`;
+  return `ไม่รองรับชนิดไฟล์ "${file.name}" (รองรับ JPG, PNG, WEBP, PDF, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT, ZIP, MP4)`;
 }
 
 function isSafeHttpUrl(url?: string): boolean {
@@ -935,7 +949,7 @@ export function TasksPage() {
     updateTaskDetails,
     reviewTaskSubmission,
     reviewTaskExtension,
-    getTaskFileSignedUrl,
+    getTaskFileSignedUrlResult,
     triggerUpcomingTaskReminders,
     toast,
   } = useApp();
@@ -985,8 +999,15 @@ export function TasksPage() {
     percent: 0,
     label: '',
   });
-  const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
-  const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
+  const [signedUrlStates, setSignedUrlStates] = useState<Record<string, SignedUrlEntry>>({});
+  const inFlightSignedUrlsRef = useRef<Set<string>>(new Set());
+  const signedUrlStatesRef = useRef<Record<string, SignedUrlEntry>>({});
+  signedUrlStatesRef.current = signedUrlStates;
+  const [previewState, setPreviewState] = useState<{
+    queue: PreviewQueueItem[];
+    startIndex: number;
+    startFullscreen: boolean;
+  } | null>(null);
 
   // Create form state
   const [title, setTitle] = useState('');
@@ -1301,30 +1322,86 @@ export function TasksPage() {
     return scopedItems.find((r) => r.ta.id === reviewTarget.ta.id) ?? reviewTarget;
   }, [reviewTarget, scopedItems]);
 
-  // Resolve signed URLs lazily when opening detail or review modal
+  // Resolve signed URLs with real loading/error/retry states, 15s timeout & auto expiry refresh
   const ensureSignedUrl = useCallback(
-    async (bucket: 'task-attachments' | 'task-submissions', path?: string) => {
-      if (!path) return;
-      const key = `${bucket}:${path}`;
-      if (signedUrls[key]) return;
-      const url = await getTaskFileSignedUrl(bucket, path);
-      if (url) setSignedUrls((prev) => ({ ...prev, [key]: url }));
+    async (bucket: TaskBucket, path?: string, force = false) => {
+      const cleanPath = (path || '').trim().replace(/^\/+/, '');
+      if (!cleanPath) return;
+      const key = makeSignedUrlKey(bucket, cleanPath);
+      if (!key) return;
+      if (inFlightSignedUrlsRef.current.has(key)) return;
+
+      const existing = signedUrlStatesRef.current[key];
+      const isExpired = existing?.expiresAt ? Date.now() >= existing.expiresAt : false;
+      if (!force && existing?.status === 'ready' && existing.url && !isExpired) return;
+      if (!force && existing?.status === 'error') return;
+
+      const nextRetryCount = force ? (existing?.retryCount ?? 0) + 1 : existing?.retryCount ?? 0;
+      inFlightSignedUrlsRef.current.add(key);
+      setSignedUrlStates((prev) => ({
+        ...prev,
+        [key]: { status: 'loading', retryCount: nextRetryCount },
+      }));
+
+      let timeoutId: number | undefined;
+      try {
+        const timeoutPromise = new Promise<{ url: null; error: string }>((resolve) => {
+          timeoutId = window.setTimeout(() => {
+            resolve({
+              url: null,
+              error: 'หมดเวลาการสร้างลิงก์เปิดไฟล์ (เกิน 15 วินาที) กรุณากดโหลดไฟล์ใหม่',
+            });
+          }, 15000);
+        });
+        const res = await Promise.race([
+          getTaskFileSignedUrlResult(bucket, cleanPath),
+          timeoutPromise,
+        ]);
+        if (res.url) {
+          setSignedUrlStates((prev) => ({
+            ...prev,
+            [key]: {
+              status: 'ready',
+              url: res.url!,
+              expiresAt: 'expiresAt' in res ? res.expiresAt : Date.now() + 55 * 60 * 1000,
+              retryCount: nextRetryCount,
+            },
+          }));
+        } else {
+          setSignedUrlStates((prev) => ({
+            ...prev,
+            [key]: {
+              status: 'error',
+              error: res.error || 'ไม่สามารถสร้างลิงก์เปิดไฟล์ได้ กรุณากดโหลดไฟล์ใหม่',
+              retryCount: nextRetryCount,
+            },
+          }));
+        }
+      } finally {
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        inFlightSignedUrlsRef.current.delete(key);
+      }
     },
-    [getTaskFileSignedUrl, signedUrls]
+    [getTaskFileSignedUrlResult]
   );
 
+  // Auto-resolve signed URLs whenever detail modal OR review modal is open
   useEffect(() => {
-    const active = detailItem ?? liveReviewItem;
-    if (!active) return;
-    active.task.attachments.forEach((a) => {
-      if (a.path) ensureSignedUrl('task-attachments', a.path);
-    });
-    active.ta.versions.forEach((v) => {
-      v.files.forEach((f) => {
-        if (f.path) ensureSignedUrl('task-submissions', f.path);
+    const actives = [detailItem, liveReviewItem].filter(
+      (x): x is NonNullable<typeof detailItem> => Boolean(x)
+    );
+    if (actives.length === 0) return;
+    actives.forEach((active) => {
+      active.task.attachments.forEach((a) => {
+        if (a.path) ensureSignedUrl(getAttachmentBucket(a, 'task-attachments'), a.path);
       });
-      v.feedbackAttachments.forEach((f) => {
-        if (f.path) ensureSignedUrl('task-submissions', f.path);
+      active.ta.versions.forEach((v) => {
+        v.files.forEach((f) => {
+          if (f.path) ensureSignedUrl(getAttachmentBucket(f, 'task-submissions'), f.path);
+        });
+        v.feedbackAttachments.forEach((f) => {
+          if (f.path) ensureSignedUrl(getAttachmentBucket(f, 'task-submissions'), f.path);
+        });
       });
     });
   }, [detailItem, liveReviewItem, ensureSignedUrl]);
@@ -1784,125 +1861,31 @@ export function TasksPage() {
     }
   };
 
-  const renderAttachmentChip = (
-    att: TaskAttachment,
-    bucket: 'task-attachments' | 'task-submissions'
-  ) => {
-    const key = att.path ? `${bucket}:${att.path}` : '';
-    const url = key ? signedUrls[key] : '';
-    const isImg = isImageAttachment(att);
-    const docMeta = getDocIconMeta(att.name || att.path, att.mime);
-    const DocIcon = docMeta.Icon;
-    return (
-      <div
-        key={`${att.path || att.name}`}
-        className="inline-flex items-center gap-2 rounded-lg border border-[#E6EAF2] bg-white px-2.5 py-1.5 text-xs"
-      >
-        <DocIcon size={14} className={`${docMeta.iconCls} shrink-0`} />
-        <span className="max-w-[180px] truncate text-[#172033]">{att.name}</span>
-        {att.size ? (
-          <span className="text-[10px] text-[#64748B] shrink-0">{formatFileSize(att.size)}</span>
-        ) : null}
-        {url ? (
-          <>
-            {isImg && (
-              <button
-                type="button"
-                onClick={() => setLightbox({ url, title: att.name })}
-                className="text-[#DB2777] font-semibold hover:underline cursor-pointer shrink-0"
-              >
-                ดูรูป
-              </button>
-            )}
-            <a
-              href={url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-0.5 text-[#2563EB] font-semibold hover:underline shrink-0"
-            >
-              <Download size={12} /> ดาวน์โหลด
-            </a>
-          </>
-        ) : (
-          att.path && (
-            <button
-              type="button"
-              onClick={() => ensureSignedUrl(bucket, att.path)}
-              className="text-[#2563EB] hover:underline cursor-pointer shrink-0"
-            >
-              โหลดลิงก์
-            </button>
-          )
-        )}
-      </div>
-    );
-  };
+  const openLocalImagePreview = useCallback((url: string, title: string) => {
+    setPreviewState({
+      queue: [{ att: { name: title, mime: 'image/png' }, bucket: 'task-submissions', localUrl: url }],
+      startIndex: 0,
+      startFullscreen: false,
+    });
+  }, []);
 
   const renderAttachmentGallery = (
     items: TaskAttachment[],
-    bucket: 'task-attachments' | 'task-submissions'
-  ) => {
-    if (items.length === 0) return null;
-    const images = items.filter(isImageAttachment);
-    const docs = items.filter((a) => !isImageAttachment(a));
-    return (
-      <div className="space-y-2">
-        {images.length > 0 && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {images.map((att) => {
-              const key = att.path ? `${bucket}:${att.path}` : '';
-              const url = key ? signedUrls[key] : '';
-              return (
-                <div
-                  key={`${att.path || att.name}`}
-                  className="rounded-lg border border-[#E6EAF2] bg-white overflow-hidden"
-                >
-                  {url ? (
-                    <button
-                      type="button"
-                      onClick={() => setLightbox({ url, title: att.name })}
-                      className="block w-full h-28 bg-[#F8FAFC] cursor-pointer overflow-hidden"
-                      title="คลิกเพื่อดูรูปขนาดใหญ่"
-                    >
-                      <img src={url} alt={att.name} className="w-full h-full object-cover" />
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => att.path && ensureSignedUrl(bucket, att.path)}
-                      className="w-full h-28 bg-[#F8FAFC] flex flex-col items-center justify-center gap-1 text-[11px] text-[#2563EB] cursor-pointer"
-                    >
-                      <Loader2 size={16} className="animate-spin" />
-                      <span>โหลดรูปภาพ...</span>
-                    </button>
-                  )}
-                  <div className="px-2 py-1.5 flex items-center justify-between gap-1 border-t border-[#E6EAF2]">
-                    <span className="text-[10px] text-[#334155] truncate">{att.name}</span>
-                    {url && (
-                      <a
-                        href={url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[#2563EB] shrink-0 hover:underline"
-                        title="เปิด/ดาวน์โหลด"
-                      >
-                        <Download size={12} />
-                      </a>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-        {docs.length > 0 && (
-          <div className="flex flex-wrap gap-2">
-            {docs.map((f) => renderAttachmentChip(f, bucket))}
-          </div>
-        )}
-      </div>
-    );
-  };
+    bucket: TaskBucket,
+    submittedAt?: string
+  ) => (
+    <TaskAttachmentGallery
+      items={items}
+      bucket={bucket}
+      submittedAt={submittedAt}
+      signedUrlStates={signedUrlStates}
+      onRequestUrl={(b, p, force) => ensureSignedUrl(b, p, force)}
+      onOpenPreview={(queue, startIndex, startFullscreen = false) =>
+        setPreviewState({ queue, startIndex, startFullscreen })
+      }
+      onToastError={(msg) => toast('error', msg)}
+    />
+  );
 
   const renderLinksList = (links: TaskLinkItem[], fallbackUrl?: string) => {
     const normalized =
@@ -2735,7 +2718,7 @@ export function TasksPage() {
               {task.attachments.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="font-semibold text-[#172033]">ไฟล์ประกอบจากผู้มอบหมาย</div>
-                  {renderAttachmentGallery(task.attachments, 'task-attachments')}
+                  {renderAttachmentGallery(task.attachments, 'task-attachments', task.createdAt)}
                 </div>
               )}
 
@@ -2768,7 +2751,7 @@ export function TasksPage() {
                       </div>
                       {v.note && <p className="text-[#334155] whitespace-pre-wrap">{v.note}</p>}
                       {renderLinksList(v.submissionLinks, v.submissionUrl)}
-                      {renderAttachmentGallery(v.files, 'task-submissions')}
+                      {renderAttachmentGallery(v.files, 'task-submissions', v.submittedAt)}
                       {(v.feedback ||
                         v.feedbackAttachments.length > 0 ||
                         (v.feedbackLinks && v.feedbackLinks.length > 0)) && (
@@ -2779,7 +2762,7 @@ export function TasksPage() {
                           </div>
                           {v.feedback && <p className="text-[#831843] whitespace-pre-wrap">{v.feedback}</p>}
                           {renderLinksList(v.feedbackLinks)}
-                          {renderAttachmentGallery(v.feedbackAttachments, 'task-submissions')}
+                          {renderAttachmentGallery(v.feedbackAttachments, 'task-submissions', v.reviewedAt)}
                         </div>
                       )}
                     </div>
@@ -3046,7 +3029,7 @@ export function TasksPage() {
                 if (err) toast('error', err);
                 else setCreateFiles((prev) => prev.map((f, i) => (i === idx ? nextFile : f)));
               }}
-              onPreviewImage={(url, name) => setLightbox({ url, title: name })}
+              onPreviewImage={openLocalImagePreview}
             />
           </div>
 
@@ -3166,7 +3149,7 @@ export function TasksPage() {
                 linkLabelDraft={subLinkLabelDraft}
                 onChangeLinkLabelDraft={setSubLinkLabelDraft}
                 onError={(msg) => toast('error', msg)}
-                onPreviewImage={(url, name) => setLightbox({ url, title: name })}
+                onPreviewImage={openLocalImagePreview}
                 accent="blue"
                 disabled={busy}
               />
@@ -3413,7 +3396,7 @@ export function TasksPage() {
                   if (err) toast('error', err);
                   else setEditNewFiles((prev) => prev.map((f, i) => (i === idx ? nextFile : f)));
                 }}
-                onPreviewImage={(url, name) => setLightbox({ url, title: name })}
+                onPreviewImage={openLocalImagePreview}
               />
             </div>
 
@@ -3546,7 +3529,7 @@ export function TasksPage() {
                           </div>
                         )}
                         {renderLinksList(v.submissionLinks, v.submissionUrl)}
-                        {renderAttachmentGallery(v.files, 'task-submissions')}
+                        {renderAttachmentGallery(v.files, 'task-submissions', v.submittedAt)}
                       </div>
                     ))}
                   </div>
@@ -3602,7 +3585,7 @@ export function TasksPage() {
                     linkLabelDraft={feedbackLinkLabelDraft}
                     onChangeLinkLabelDraft={setFeedbackLinkLabelDraft}
                     onError={(msg) => toast('error', msg)}
-                    onPreviewImage={(url, name) => setLightbox({ url, title: name })}
+                    onPreviewImage={openLocalImagePreview}
                     accent="pink"
                     disabled={busy}
                   />
@@ -3643,23 +3626,17 @@ export function TasksPage() {
         })()}
       </Modal>
 
-      {/* Image Lightbox */}
-      {lightbox && (
-        <div
-          className="fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-4"
-          onClick={() => setLightbox(null)}
-        >
-          <div className="relative max-w-4xl max-h-[90vh]" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              onClick={() => setLightbox(null)}
-              className="absolute -top-9 right-0 text-white hover:text-[#F9A8D4] cursor-pointer inline-flex items-center gap-1 text-xs"
-            >
-              <X size={16} /> ปิด
-            </button>
-            <img src={lightbox.url} alt={lightbox.title} className="max-h-[85vh] rounded-lg object-contain bg-white" />
-          </div>
-        </div>
+      {/* Unified In-App File Preview Modal (Images, PDF, Word, Excel, PowerPoint, MP4, TXT, ZIP) */}
+      {previewState && (
+        <TaskFilePreviewModal
+          queue={previewState.queue}
+          startIndex={previewState.startIndex}
+          startFullscreen={previewState.startFullscreen}
+          signedUrlStates={signedUrlStates}
+          onRequestUrl={(b, p, force) => ensureSignedUrl(b, p, force)}
+          onClose={() => setPreviewState(null)}
+          onToastError={(msg) => toast('error', msg)}
+        />
       )}
     </div>
   );

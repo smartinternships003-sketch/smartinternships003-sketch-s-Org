@@ -454,10 +454,11 @@ begin
     v_review_status := 'approved'::public.review_status;
   else
     if v_clean_feedback is null then
-      raise exception case
-        when p_status = 'info_requested' then 'กรุณาระบุข้อมูลหรือหลักฐานที่ต้องการให้นักศึกษาส่งเพิ่มเติม'
-        else 'กรุณาระบุข้อเสนอแนะหรือสิ่งที่ต้องการให้นักศึกษาแก้ไข'
-      end;
+      if p_status = 'info_requested' then
+        raise exception 'กรุณาระบุข้อมูลหรือหลักฐานที่ต้องการให้นักศึกษาส่งเพิ่มเติม';
+      else
+        raise exception 'กรุณาระบุข้อเสนอแนะหรือสิ่งที่ต้องการให้นักศึกษาแก้ไข';
+      end if;
     end if;
     if p_score is not null and (p_score < 0 or p_score > v_t.max_score) then
       raise exception 'คะแนนต้องอยู่ระหว่าง 0 ถึง %', v_t.max_score;

@@ -369,6 +369,7 @@ export type TaskSubmissionFormat = 'text' | 'image' | 'pdf' | 'word' | 'excel' |
 
 export interface TaskAttachment {
   path?: string;
+  bucket?: 'task-attachments' | 'task-submissions';
   name: string;
   mime?: string;
   size?: number;

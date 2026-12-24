@@ -383,6 +383,10 @@ interface AppContextValue {
     note?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   getTaskFileSignedUrl: (bucket: 'task-attachments' | 'task-submissions', path: string) => Promise<string | null>;
+  getTaskFileSignedUrlResult: (
+    bucket: 'task-attachments' | 'task-submissions',
+    path: string
+  ) => Promise<{ url: string | null; error?: string; expiresAt?: number }>;
   triggerUpcomingTaskReminders: () => Promise<void>;
 
   // Leave
@@ -1223,16 +1227,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!Array.isArray(raw)) return [];
         return raw
           .map((item): TaskAttachment | null => {
-            if (typeof item === 'string' && item.trim()) return { name: item.trim() };
+            if (typeof item === 'string' && item.trim()) {
+              const trimmed = item.trim();
+              const isLikelyPath = trimmed.includes('/') && !/^https?:\/\//i.test(trimmed);
+              const cleaned = isLikelyPath ? trimmed.replace(/^\/+/, '') : undefined;
+              const baseName = trimmed.split('/').pop() || trimmed;
+              return { name: baseName, path: cleaned };
+            }
             if (item && typeof item === 'object') {
               const obj = item as Record<string, unknown>;
-              const name = String(obj.name ?? obj.fileName ?? obj.path ?? '').trim();
-              if (!name) return null;
+              const rawPath = String(
+                obj.path ?? obj.file_path ?? obj.storagePath ?? obj.storage_path ?? ''
+              )
+                .trim()
+                .replace(/^\/+/, '');
+              const rawBucket = String(obj.bucket ?? obj.bucket_name ?? '').trim();
+              const bucket: TaskAttachment['bucket'] =
+                rawBucket === 'task-attachments' || rawBucket === 'task-submissions'
+                  ? rawBucket
+                  : undefined;
+              const name = String(
+                obj.name ?? obj.fileName ?? obj.file_name ?? (rawPath ? rawPath.split('/').pop() : '') ?? ''
+              ).trim();
+              if (!name && !rawPath) return null;
+              const mimeRaw = String(obj.mime ?? obj.contentType ?? obj.content_type ?? obj.type ?? '').trim();
+              const sizeRaw = obj.size ?? obj.file_size;
               return {
-                path: obj.path ? String(obj.path) : undefined,
-                name,
-                mime: obj.mime ? String(obj.mime) : undefined,
-                size: obj.size !== undefined && obj.size !== null ? Number(obj.size) : undefined,
+                path: rawPath || undefined,
+                bucket,
+                name: name || rawPath.split('/').pop() || 'ไฟล์แนบ',
+                mime: mimeRaw || undefined,
+                size:
+                  sizeRaw !== undefined && sizeRaw !== null && Number.isFinite(Number(sizeRaw))
+                    ? Number(sizeRaw)
+                    : undefined,
               };
             }
             return null;
@@ -3417,7 +3445,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ppt: 'application/vnd.ms-powerpoint',
       pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       txt: 'text/plain',
+      csv: 'text/csv',
       zip: 'application/zip',
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      mov: 'video/quicktime',
     };
     return map[ext] || 'application/octet-stream';
   };
@@ -3459,6 +3491,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         uploaded.push({
           path: safePath,
+          bucket,
           name: file.name,
           mime: contentType,
           size: file.size,
@@ -3473,15 +3506,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [currentUser, requireClient]
   );
 
-  const getTaskFileSignedUrl = useCallback(
-    async (bucket: 'task-attachments' | 'task-submissions', path: string): Promise<string | null> => {
+  const mapStorageSignedUrlError = (rawMessage?: string, bucket?: string): string => {
+    const msg = (rawMessage || '').trim();
+    const lower = msg.toLowerCase();
+    if (!msg) return 'ไม่สามารถสร้างลิงก์เปิดไฟล์ได้ กรุณาลองใหม่อีกครั้ง';
+    if (lower.includes('bucket not found')) {
+      return `ไม่พบพื้นที่จัดเก็บไฟล์ (${bucket || 'storage'}) กรุณาตรวจสอบการตั้งค่า Supabase Storage`;
+    }
+    if (lower.includes('object not found') || lower.includes('not found') || lower.includes('404')) {
+      return 'ไม่พบไฟล์ในระบบจัดเก็บ หรือบัญชีของคุณไม่มีสิทธิ์เข้าถึงไฟล์นี้ (ตรวจสอบ Storage Policy ใน Migration 0023)';
+    }
+    if (lower.includes('row-level security') || lower.includes('permission') || lower.includes('unauthorized') || lower.includes('403')) {
+      return 'คุณไม่มีสิทธิ์เข้าถึงไฟล์นี้ตามสิทธิ์ของบทบาท (กรุณาตรวจสอบการรัน Migration 0023)';
+    }
+    if (lower.includes('jwt') || lower.includes('expired') || lower.includes('token')) {
+      return 'เซสชันการเข้าสู่ระบบหมดอายุ กรุณากดลองใหม่หรือเข้าสู่ระบบอีกครั้ง';
+    }
+    if (lower.includes('fetch') || lower.includes('network') || lower.includes('timeout')) {
+      return 'เชื่อมต่อระบบจัดเก็บไฟล์ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วกดลองใหม่';
+    }
+    return `ไม่สามารถเปิดไฟล์ได้: ${msg}`;
+  };
+
+  const getTaskFileSignedUrlResult = useCallback(
+    async (
+      bucket: 'task-attachments' | 'task-submissions',
+      path: string
+    ): Promise<{ url: string | null; error?: string; expiresAt?: number }> => {
       const client = requireClient();
-      if (!client || !path) return null;
-      const { data, error } = await client.storage.from(bucket).createSignedUrl(path, 3600);
-      if (error || !data?.signedUrl) return null;
-      return data.signedUrl;
+      if (!client) {
+        return { url: null, error: 'ยังไม่ได้เชื่อมต่อฐานข้อมูล Supabase' };
+      }
+      const cleanPath = String(path || '').trim().replace(/^\/+/, '');
+      if (!cleanPath) {
+        return { url: null, error: 'ไม่พบตำแหน่งจัดเก็บไฟล์ (file_path ว่างเปล่า)' };
+      }
+      try {
+        const ttlSeconds = 3600;
+        const { data, error } = await client.storage.from(bucket).createSignedUrl(cleanPath, ttlSeconds);
+        if (error || !data?.signedUrl) {
+          const reason = mapStorageSignedUrlError(error?.message, bucket);
+          console.warn(`[Storage SignedUrl] bucket=${bucket} path=${cleanPath} error=`, error?.message);
+          return { url: null, error: reason };
+        }
+        return {
+          url: data.signedUrl,
+          // Mark client expiry 5 minutes early so we auto-refresh before expiration
+          expiresAt: Date.now() + (ttlSeconds - 300) * 1000,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`[Storage SignedUrl Exception] bucket=${bucket} path=${cleanPath}`, message);
+        return { url: null, error: mapStorageSignedUrlError(message, bucket) };
+      }
     },
     [requireClient]
+  );
+
+  const getTaskFileSignedUrl = useCallback(
+    async (bucket: 'task-attachments' | 'task-submissions', path: string): Promise<string | null> => {
+      const res = await getTaskFileSignedUrlResult(bucket, path);
+      return res.url;
+    },
+    [getTaskFileSignedUrlResult]
   );
 
   const createTask = useCallback(
@@ -4776,6 +4863,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         reviewTaskSubmission,
         reviewTaskExtension,
         getTaskFileSignedUrl,
+        getTaskFileSignedUrlResult,
         triggerUpcomingTaskReminders,
         submitLeaveRequest,
         updateOrCancelLeave,
