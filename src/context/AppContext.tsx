@@ -327,10 +327,18 @@ interface AppContextValue {
     allowResubmission: boolean;
     files?: File[];
     assignedStudentIds: string[];
+    onProgress?: (percent: number, label: string) => void;
   }) => Promise<{ ok: boolean; taskId?: string; error?: string }>;
+  markTaskInProgress: (assignmentId: string) => Promise<{ ok: boolean; error?: string }>;
   submitTaskVersion: (
     assignmentId: string,
-    payload: { note: string; submissionUrl?: string; files?: File[] }
+    payload: {
+      note: string;
+      submissionUrl?: string;
+      files?: File[];
+      existingFiles?: TaskAttachment[];
+      onProgress?: (percent: number, label: string) => void;
+    }
   ) => Promise<{ ok: boolean; error?: string }>;
   requestTaskExtension: (
     assignmentId: string,
@@ -342,7 +350,8 @@ interface AppContextValue {
     status: 'approved' | 'revision_requested',
     score: number,
     feedback: string,
-    feedbackFiles?: File[]
+    feedbackFiles?: File[],
+    onProgress?: (percent: number, label: string) => void
   ) => Promise<{ ok: boolean; error?: string }>;
   reviewTaskExtension: (
     assignmentId: string,
@@ -1266,7 +1275,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-      const allFormats: TaskSubmissionFormat[] = ['text', 'image', 'pdf', 'word', 'excel', 'link'];
+      const allFormats: TaskSubmissionFormat[] = ['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'link'];
 
       setTasks(
         (tasksRes.data ?? []).map((t: Record<string, unknown>) => {
@@ -3321,21 +3330,51 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
-  // --- Tasks (Atomic RPCs + Real Private Storage + Realtime Notifications) ---
+  // --- Tasks (Atomic RPCs + Real Private Storage + Progress + Realtime Notifications) ---
+  const inferTaskMimeType = (file: File): string => {
+    if (file.type && file.type.trim() !== '') return file.type;
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const map: Record<string, string> = {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+      pdf: 'application/pdf',
+      doc: 'application/msword',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      xls: 'application/vnd.ms-excel',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ppt: 'application/vnd.ms-powerpoint',
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      zip: 'application/zip',
+    };
+    return map[ext] || 'application/octet-stream';
+  };
+
   const uploadTaskFiles = useCallback(
-    async (bucket: 'task-attachments' | 'task-submissions', files: File[]): Promise<{ ok: true; items: TaskAttachment[] } | { ok: false; error: string }> => {
+    async (
+      bucket: 'task-attachments' | 'task-submissions',
+      files: File[],
+      onProgress?: (percent: number, label: string) => void
+    ): Promise<{ ok: true; items: TaskAttachment[] } | { ok: false; error: string }> => {
       if (!files.length) return { ok: true, items: [] };
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนอัปโหลดไฟล์' };
       const uploaded: TaskAttachment[] = [];
-      for (const file of files) {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
         if (file.size > 5 * 1024 * 1024) {
           return { ok: false, error: `ไฟล์ "${file.name}" มีขนาดเกิน 5 MB` };
         }
-        const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
+        onProgress?.(
+          Math.round((i / files.length) * 80),
+          `กำลังอัปโหลดไฟล์ (${i + 1}/${files.length}): ${file.name}`
+        );
+        const contentType = inferTaskMimeType(file);
+        const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
         const safePath = `${currentUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
         const { error: upErr } = await client.storage.from(bucket).upload(safePath, file, {
-          contentType: file.type || 'application/octet-stream',
+          contentType,
           upsert: false,
         });
         if (upErr) {
@@ -3344,9 +3383,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         uploaded.push({
           path: safePath,
           name: file.name,
-          mime: file.type || undefined,
+          mime: contentType,
           size: file.size,
         });
+        onProgress?.(
+          Math.round(((i + 1) / files.length) * 80),
+          `อัปโหลดสำเร็จ (${i + 1}/${files.length}): ${file.name}`
+        );
       }
       return { ok: true, items: uploaded };
     },
@@ -3377,6 +3420,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       allowResubmission: boolean;
       files?: File[];
       assignedStudentIds: string[];
+      onProgress?: (percent: number, label: string) => void;
     }): Promise<{ ok: boolean; taskId?: string; error?: string }> => {
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
@@ -3387,7 +3431,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       let attachments: TaskAttachment[] = [];
       if (payload.files && payload.files.length > 0) {
-        const up = await uploadTaskFiles('task-attachments', payload.files);
+        const up = await uploadTaskFiles('task-attachments', payload.files, payload.onProgress);
         if (!up.ok) {
           toast('error', 'อัปโหลดไฟล์ประกอบไม่สำเร็จ', up.error);
           return { ok: false, error: up.error };
@@ -3395,6 +3439,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         attachments = up.items;
       }
 
+      payload.onProgress?.(90, 'กำลังบันทึกการมอบหมายงาน...');
       const isoDue = payload.dueAt ? new Date(payload.dueAt).toISOString() : null;
       const { data, error } = await client.rpc('create_task_secure', {
         p_title: payload.title.trim(),
@@ -3404,7 +3449,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         p_max_score: payload.maxScore,
         p_assignment_mode: payload.assignmentMode,
         p_group_name: nullableText(payload.groupName),
-        p_allowed_formats: payload.allowedFormats.length > 0 ? payload.allowedFormats : ['text', 'image', 'pdf', 'word', 'excel', 'link'],
+        p_allowed_formats:
+          payload.allowedFormats.length > 0
+            ? payload.allowedFormats
+            : ['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'link'],
         p_allow_resubmission: payload.allowResubmission,
         p_attachments: attachments,
         p_assigned_student_ids: validStudents,
@@ -3414,6 +3462,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'มอบหมายงานไม่สำเร็จ', error.message);
         return { ok: false, error: error.message };
       }
+      payload.onProgress?.(100, 'มอบหมายงานสำเร็จ');
       await refreshAllData();
       toast('success', 'มอบหมายงานเรียบร้อย', 'ระบบส่งแจ้งเตือนไปยังนักศึกษาที่เลือกแล้ว');
       return { ok: true, taskId: data ? String(data) : undefined };
@@ -3421,24 +3470,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [activeRound, currentUser, refreshAllData, requireClient, toast, uploadTaskFiles]
   );
 
+  const markTaskInProgress = useCallback(
+    async (assignmentId: string): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('mark_task_in_progress_secure', {
+        p_assignment_id: assignmentId,
+      });
+      if (error) {
+        toast('error', 'อัปเดตสถานะไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'เปลี่ยนสถานะเป็นกำลังดำเนินการแล้ว');
+      return { ok: true };
+    },
+    [currentUser, refreshAllData, requireClient, toast]
+  );
+
   const submitTaskVersion = useCallback(
     async (
       assignmentId: string,
-      payload: { note: string; submissionUrl?: string; files?: File[] }
+      payload: {
+        note: string;
+        submissionUrl?: string;
+        files?: File[];
+        existingFiles?: TaskAttachment[];
+        onProgress?: (percent: number, label: string) => void;
+      }
     ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
 
-      let uploadedFiles: TaskAttachment[] = [];
+      let uploadedFiles: TaskAttachment[] = [...(payload.existingFiles ?? [])];
       if (payload.files && payload.files.length > 0) {
-        const up = await uploadTaskFiles('task-submissions', payload.files);
+        const up = await uploadTaskFiles('task-submissions', payload.files, payload.onProgress);
         if (!up.ok) {
           toast('error', 'อัปโหลดไฟล์งานไม่สำเร็จ', up.error);
           return { ok: false, error: up.error };
         }
-        uploadedFiles = up.items;
+        uploadedFiles = [...uploadedFiles, ...up.items];
       }
 
+      payload.onProgress?.(90, 'กำลังบันทึกการส่งงาน...');
       const { error } = await client.rpc('submit_task_version_secure', {
         p_assignment_id: assignmentId,
         p_note: payload.note.trim(),
@@ -3449,8 +3523,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'ส่งงานไม่สำเร็จ', error.message);
         return { ok: false, error: error.message };
       }
+      payload.onProgress?.(100, 'ส่งงานสำเร็จ');
       await refreshAllData();
-      toast('success', 'ส่งงานเรียบร้อยแล้ว', 'ระบบแจ้งเตือนผู้มอบหมายงานเพื่อรอตรวจแล้ว');
+      toast('success', 'ส่งงานเรียบร้อยแล้ว', 'ระบบบันทึกวันเวลาและแจ้งเตือนผู้มอบหมายงานแล้ว');
       return { ok: true };
     },
     [currentUser, refreshAllData, requireClient, toast, uploadTaskFiles]
@@ -3487,14 +3562,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       status: 'approved' | 'revision_requested',
       score: number,
       feedback: string,
-      feedbackFiles?: File[]
+      feedbackFiles?: File[],
+      onProgress?: (percent: number, label: string) => void
     ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
 
       let fbAttachments: TaskAttachment[] = [];
       if (feedbackFiles && feedbackFiles.length > 0) {
-        const up = await uploadTaskFiles('task-submissions', feedbackFiles);
+        const up = await uploadTaskFiles('task-submissions', feedbackFiles, onProgress);
         if (!up.ok) {
           toast('error', 'อัปโหลดไฟล์ตอบกลับไม่สำเร็จ', up.error);
           return { ok: false, error: up.error };
@@ -3502,6 +3578,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         fbAttachments = up.items;
       }
 
+      onProgress?.(90, 'กำลังบันทึกผลการตรวจงาน...');
       const { error } = await client.rpc('review_task_submission_secure', {
         p_assignment_id: assignmentId,
         p_status: status,
@@ -3513,6 +3590,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('error', 'บันทึกผลการตรวจไม่สำเร็จ', error.message);
         return { ok: false, error: error.message };
       }
+      onProgress?.(100, 'บันทึกผลการตรวจเรียบร้อย');
       await refreshAllData();
       toast(
         'success',
@@ -4525,6 +4603,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         reviewDailyLog,
         tasksLoadError,
         createTask,
+        markTaskInProgress,
         submitTaskVersion,
         requestTaskExtension,
         reviewTaskSubmission,

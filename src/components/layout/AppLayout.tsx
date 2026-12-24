@@ -102,7 +102,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       return { ...item, label: 'จับคู่นักศึกษา' };
     }
     if (item.to === '/tasks') {
-      if (currentUser.role === 'student') return { ...item, label: 'ส่งงาน' };
+      if (currentUser.role === 'student') return { ...item, label: 'งานที่ได้รับมอบหมาย' };
       if (currentUser.role === 'mentor') return { ...item, label: 'มอบหมายงานและตรวจงาน' };
       if (currentUser.role === 'teacher') return { ...item, label: 'งานนิเทศและติดตามผลงาน' };
       if (currentUser.role === 'admin') return { ...item, label: 'ภาพรวมและตรวจสอบงาน' };

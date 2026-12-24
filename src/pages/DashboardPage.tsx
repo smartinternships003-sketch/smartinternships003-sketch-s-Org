@@ -322,7 +322,7 @@ export function DashboardPage() {
     const pendingLogs = dailyLogs.filter((l) => l.status === 'submitted').length;
     const myTaskIds = new Set(tasks.filter((t) => t.mentorId === currentUser.id).map((t) => t.id));
     const pendingTasks = taskAssignments.filter(
-      (ta) => myTaskIds.has(ta.taskId) && ta.status === 'submitted'
+      (ta) => myTaskIds.has(ta.taskId) && (ta.status === 'submitted' || ta.status === 'resubmitted')
     ).length;
     const myAcceptedStudentIds = new Set(
       mentorMatches.filter((m) => m.mentorId === currentUser.id && m.status === 'accepted').map((m) => m.studentId)

@@ -22,10 +22,14 @@ import {
   X,
   FileText,
   Link2,
+  PlayCircle,
+  FileSpreadsheet,
+  ListChecks,
+  Edit3,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, PRIORITY_LABELS, formatThaiDate, formatThaiTime } from '../data/constants';
-import { validateUploadFile } from '../lib/supabase';
+import { MAX_UPLOAD_BYTES } from '../lib/supabase';
 import { Modal, PageHeader, StatusText } from '../components/ui/Common';
 import type {
   TaskAssignment,
@@ -43,7 +47,18 @@ const ALLOWED_TASK_MIME = [
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.ms-excel',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'application/zip',
+];
+
+const ALLOWED_TASK_EXTS = [
+  'jpg', 'jpeg', 'png', 'webp',
+  'pdf',
+  'doc', 'docx',
+  'xls', 'xlsx',
+  'ppt', 'pptx',
+  'zip',
 ];
 
 const FORMAT_OPTIONS: Array<{ value: TaskSubmissionFormat; label: string }> = [
@@ -52,30 +67,55 @@ const FORMAT_OPTIONS: Array<{ value: TaskSubmissionFormat; label: string }> = [
   { value: 'pdf', label: 'PDF' },
   { value: 'word', label: 'Word' },
   { value: 'excel', label: 'Excel' },
+  { value: 'powerpoint', label: 'PowerPoint' },
   { value: 'link', label: 'ลิงก์ผลงาน' },
 ];
 
 type StatusFilter =
   | 'all'
   | 'unsubmitted'
+  | 'in_progress'
+  | 'due_soon'
   | 'submitted_any'
   | 'submitted'
+  | 'resubmitted'
   | 'revision_requested'
   | 'approved'
-  | 'overdue';
+  | 'overdue'
+  | 'extension_requested'
+  | 'issues';
+
+function validateTaskFile(file: File): string | null {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return `ไฟล์ "${file.name}" มีขนาดเกิน 5 MB (ขนาดปัจจุบัน ${(file.size / 1024 / 1024).toFixed(2)} MB)`;
+  }
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  if (file.type && ALLOWED_TASK_MIME.includes(file.type)) return null;
+  if (ext && ALLOWED_TASK_EXTS.includes(ext)) return null;
+  return `ไม่รองรับชนิดไฟล์ "${file.name}" (รองรับรูปภาพ, PDF, Word, Excel, PowerPoint, ZIP)`;
+}
+
+function isSafeHttpUrl(url?: string): boolean {
+  if (!url) return false;
+  return /^https?:\/\//i.test(url.trim());
+}
 
 function isOverdue(ta: TaskAssignment, task: TaskItem): boolean {
-  if (ta.status === 'approved' || ta.status === 'submitted') return false;
+  if (ta.status === 'approved' || ta.status === 'submitted' || ta.status === 'resubmitted') return false;
   const dueMs = new Date(ta.extendedDueAt ?? task.dueAt).getTime();
   return Number.isFinite(dueMs) && Date.now() > dueMs;
 }
 
 function isDueSoon(ta: TaskAssignment, task: TaskItem): boolean {
-  if (ta.status === 'approved' || ta.status === 'submitted') return false;
+  if (ta.status === 'approved' || ta.status === 'submitted' || ta.status === 'resubmitted') return false;
   const dueMs = new Date(ta.extendedDueAt ?? task.dueAt).getTime();
   if (!Number.isFinite(dueMs)) return false;
   const diff = dueMs - Date.now();
   return diff > 0 && diff <= 48 * 3600 * 1000;
+}
+
+function hasPendingExtension(ta: TaskAssignment): boolean {
+  return Boolean(ta.extensionRequest && ta.extensionRequest.status === 'submitted');
 }
 
 function isImageAttachment(att: TaskAttachment): boolean {
@@ -84,34 +124,145 @@ function isImageAttachment(att: TaskAttachment): boolean {
   return mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(target);
 }
 
+function isImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+}
+
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
 function getFileAcceptForFormats(formats: TaskSubmissionFormat[]): string {
   const parts: string[] = [];
   if (formats.includes('image')) parts.push('image/jpeg,image/png,image/webp');
   if (formats.includes('pdf')) parts.push('application/pdf');
-  if (formats.includes('word'))
+  if (formats.includes('word')) {
     parts.push('.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-  if (formats.includes('excel'))
+  }
+  if (formats.includes('excel')) {
     parts.push('.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  return parts.join(',') || '*/*';
+  }
+  if (formats.includes('powerpoint')) {
+    parts.push('.ppt,.pptx,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation');
+  }
+  return parts.join(',') || ALLOWED_TASK_MIME.join(',');
 }
 
 function getAssignmentStatusMeta(ta: TaskAssignment, task: TaskItem): {
   tone: 'green' | 'blue' | 'amber' | 'red' | 'gray';
   label: string;
 } {
+  const latest = ta.versions[ta.versions.length - 1];
   if (ta.status === 'approved') {
-    return { tone: 'green', label: `ตรวจผ่านแล้ว (${ta.latestScore ?? 0}/${task.maxScore})` };
+    return { tone: 'green', label: `ตรวจงานแล้ว (${ta.latestScore ?? 0}/${task.maxScore})` };
+  }
+  if (ta.status === 'resubmitted') {
+    return { tone: 'blue', label: latest?.isLate ? 'ส่งแก้ไขแล้ว (ล่าช้า)' : 'ส่งแก้ไขแล้ว · รอตรวจงาน' };
   }
   if (ta.status === 'submitted') {
-    return { tone: 'blue', label: 'รอตรวจ' };
+    return { tone: 'blue', label: latest?.isLate ? 'ส่งงานล่าช้า · รอตรวจงาน' : 'ส่งงานแล้ว · รอตรวจงาน' };
   }
   if (ta.status === 'revision_requested') {
     return { tone: 'amber', label: 'ต้องแก้ไข' };
   }
-  if (isOverdue(ta, task)) {
-    return { tone: 'red', label: 'เลยกำหนดส่ง' };
+  if (ta.status === 'in_progress') {
+    return isOverdue(ta, task)
+      ? { tone: 'red', label: 'กำลังดำเนินการ (เลยกำหนด)' }
+      : { tone: 'blue', label: 'กำลังดำเนินการ' };
+  }
+  if (ta.status === 'late' || isOverdue(ta, task)) {
+    return { tone: 'red', label: 'ส่งงานล่าช้า (ยังไม่ได้ส่ง)' };
   }
   return { tone: 'gray', label: 'ยังไม่ได้ส่ง' };
+}
+
+function getStatusPlainLabel(ta: TaskAssignment, task: TaskItem): string {
+  return getAssignmentStatusMeta(ta, task).label;
+}
+
+function FilePreviewList({
+  files,
+  onRemove,
+  accentClass = 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]',
+}: {
+  files: File[];
+  onRemove: (idx: number) => void;
+  accentClass?: string;
+}) {
+  const previews = useMemo(
+    () =>
+      files.map((f) => ({
+        file: f,
+        url: isImageFile(f) ? URL.createObjectURL(f) : null,
+      })),
+    [files]
+  );
+
+  useEffect(() => {
+    return () => {
+      previews.forEach((p) => {
+        if (p.url) URL.revokeObjectURL(p.url);
+      });
+    };
+  }, [previews]);
+
+  if (files.length === 0) return null;
+
+  return (
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
+      {previews.map((p, idx) => (
+        <div
+          key={`${p.file.name}-${p.file.size}-${idx}`}
+          className={`flex items-center gap-2.5 rounded-lg border p-2 text-[11px] ${accentClass}`}
+        >
+          {p.url ? (
+            <img
+              src={p.url}
+              alt={p.file.name}
+              className="w-10 h-10 rounded object-cover border border-white shrink-0 bg-white"
+            />
+          ) : (
+            <div className="w-10 h-10 rounded bg-white flex items-center justify-center shrink-0 border border-[#E6EAF2]">
+              <FileText size={16} />
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="font-medium truncate text-[#172033]">{p.file.name}</div>
+            <div className="text-[10px] text-[#64748B]">{formatFileSize(p.file.size)}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onRemove(idx)}
+            className="p-1 rounded hover:bg-white text-[#DC2626] cursor-pointer shrink-0"
+            title="ลบไฟล์นี้"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function UploadProgressBar({ percent, label }: { percent: number; label: string }) {
+  if (!label) return null;
+  return (
+    <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] p-3 space-y-1.5">
+      <div className="flex items-center justify-between text-[11px] font-medium text-[#1D4ED8]">
+        <span className="truncate">{label}</span>
+        <span className="tabular-nums ml-2">{percent}%</span>
+      </div>
+      <div className="w-full h-2 rounded-full bg-white overflow-hidden border border-[#BFDBFE]">
+        <div
+          className="h-full bg-gradient-to-r from-[#2563EB] to-[#DB2777] transition-all duration-200"
+          style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
+        />
+      </div>
+    </div>
+  );
 }
 
 export function TasksPage() {
@@ -129,6 +280,7 @@ export function TasksPage() {
     getProfileById,
     getBranchById,
     createTask,
+    markTaskInProgress,
     submitTaskVersion,
     requestTaskExtension,
     reviewTaskSubmission,
@@ -143,9 +295,12 @@ export function TasksPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sourceTab, setSourceTab] = useState<'all' | 'mentor' | 'teacher'>('all');
   const [teacherViewTab, setTeacherViewTab] = useState<'mine' | 'monitor'>('mine');
+  const [ownerDisplayMode, setOwnerDisplayMode] = useState<'assignments' | 'roster'>('assignments');
 
   // Admin filters
+  const [adminStudent, setAdminStudent] = useState('all');
   const [adminDept, setAdminDept] = useState('all');
+  const [adminStudyGroup, setAdminStudyGroup] = useState('all');
   const [adminBranch, setAdminBranch] = useState('all');
   const [adminTeacher, setAdminTeacher] = useState('all');
   const [adminOwnerRole, setAdminOwnerRole] = useState<'all' | 'mentor' | 'teacher'>('all');
@@ -153,10 +308,18 @@ export function TasksPage() {
   // Modals
   const [detailAssignmentId, setDetailAssignmentId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [submitTarget, setSubmitTarget] = useState<{ ta: TaskAssignment; task: TaskItem } | null>(null);
+  const [submitTarget, setSubmitTarget] = useState<{
+    ta: TaskAssignment;
+    task: TaskItem;
+    isPreReviewEdit: boolean;
+  } | null>(null);
   const [extTarget, setExtTarget] = useState<{ ta: TaskAssignment; task: TaskItem } | null>(null);
   const [reviewTarget, setReviewTarget] = useState<{ ta: TaskAssignment; task: TaskItem } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ percent: number; label: string }>({
+    percent: 0,
+    label: '',
+  });
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
 
@@ -174,6 +337,7 @@ export function TasksPage() {
     'pdf',
     'word',
     'excel',
+    'powerpoint',
     'link',
   ]);
   const [allowResubmission, setAllowResubmission] = useState(true);
@@ -185,6 +349,7 @@ export function TasksPage() {
   const [subNote, setSubNote] = useState('');
   const [subUrl, setSubUrl] = useState('');
   const [subFiles, setSubFiles] = useState<File[]>([]);
+  const [subExistingFiles, setSubExistingFiles] = useState<TaskAttachment[]>([]);
   const subFileRef = useRef<HTMLInputElement | null>(null);
 
   // Extension form state
@@ -218,12 +383,28 @@ export function TasksPage() {
     const aid = searchParams.get('assignmentId');
     if (aid) setDetailAssignmentId(aid);
     const f = searchParams.get('filter') as StatusFilter | null;
-    if (f && ['all', 'unsubmitted', 'submitted_any', 'submitted', 'revision_requested', 'approved', 'overdue'].includes(f)) {
+    if (
+      f &&
+      [
+        'all',
+        'unsubmitted',
+        'in_progress',
+        'due_soon',
+        'submitted_any',
+        'submitted',
+        'resubmitted',
+        'revision_requested',
+        'approved',
+        'overdue',
+        'extension_requested',
+        'issues',
+      ].includes(f)
+    ) {
       setStatusFilter(f);
     }
   }, [searchParams]);
 
-  // Strictly matched students for task creation (NO unrelated students!)
+  // Strictly matched students for task creation
   const matchedStudentsForCreator = useMemo(() => {
     if (!currentUser) return [];
     if (isMentor) {
@@ -263,19 +444,29 @@ export function TasksPage() {
       })
       .filter((x): x is { ta: TaskAssignment; task: TaskItem } => Boolean(x));
 
-    if (isStudent) {
-      return rows.filter((r) => r.ta.studentId === currentUser.id);
-    }
-    if (isMentor) {
-      return rows.filter((r) => r.task.mentorId === currentUser.id);
-    }
+    if (isStudent) return rows.filter((r) => r.ta.studentId === currentUser.id);
+    if (isMentor) return rows.filter((r) => r.task.mentorId === currentUser.id);
     if (isTeacher) {
       return rows.filter(
         (r) => r.task.mentorId === currentUser.id || myTeacherStudentIds.has(r.ta.studentId)
       );
     }
-    return rows; // Admin read-only overview
+    return rows;
   }, [currentUser, isMentor, isStudent, isTeacher, taskAssignments, tasks, teacherMatches]);
+
+  // Admin study group & student dropdown options
+  const allStudentsList = useMemo(
+    () => profiles.filter((p) => p.role === 'student').sort((a, b) => a.fullName.localeCompare(b.fullName, 'th')),
+    [profiles]
+  );
+
+  const studyGroupOptions = useMemo(() => {
+    const set = new Set<string>();
+    allStudentsList.forEach((s) => {
+      if (s.studyGroup && s.studyGroup.trim()) set.add(s.studyGroup.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'th'));
+  }, [allStudentsList]);
 
   // Apply role-specific tabs, search & filters
   const filteredItems = useMemo(() => {
@@ -290,8 +481,10 @@ export function TasksPage() {
       }
       if (isAdmin) {
         if (adminOwnerRole !== 'all' && task.ownerRole !== adminOwnerRole) return false;
+        if (adminStudent !== 'all' && ta.studentId !== adminStudent) return false;
         const stu = getProfileById(ta.studentId);
         if (adminDept !== 'all' && stu?.department !== adminDept) return false;
+        if (adminStudyGroup !== 'all' && (stu?.studyGroup || '').trim() !== adminStudyGroup) return false;
         if (adminBranch !== 'all') {
           const mm = mentorMatches.find((m) => m.studentId === ta.studentId && m.status === 'accepted');
           if (!mm || mm.companyBranchId !== adminBranch) return false;
@@ -305,18 +498,28 @@ export function TasksPage() {
       if (statusFilter === 'unsubmitted' && !['assigned', 'in_progress', 'late'].includes(ta.status)) {
         return false;
       }
+      if (statusFilter === 'in_progress' && ta.status !== 'in_progress') return false;
+      if (statusFilter === 'due_soon' && !isDueSoon(ta, task)) return false;
       if (statusFilter === 'submitted_any' && ta.versions.length === 0) return false;
-      if (statusFilter === 'submitted' && ta.status !== 'submitted') return false;
+      if (statusFilter === 'submitted' && !['submitted', 'resubmitted'].includes(ta.status)) return false;
+      if (statusFilter === 'resubmitted' && ta.status !== 'resubmitted') return false;
       if (statusFilter === 'revision_requested' && ta.status !== 'revision_requested') return false;
       if (statusFilter === 'approved' && ta.status !== 'approved') return false;
       if (statusFilter === 'overdue' && !isOverdue(ta, task)) return false;
+      if (statusFilter === 'extension_requested' && !hasPendingExtension(ta)) return false;
+      if (
+        statusFilter === 'issues' &&
+        !(isOverdue(ta, task) || ta.status === 'revision_requested' || hasPendingExtension(ta))
+      ) {
+        return false;
+      }
 
       if (q) {
         const stu = getProfileById(ta.studentId);
         const owner = getProfileById(task.mentorId);
         const mm = mentorMatches.find((m) => m.studentId === ta.studentId && m.status === 'accepted');
         const br = mm ? getBranchById(mm.companyBranchId) : undefined;
-        const hay = `${task.title} ${task.description} ${task.groupName || ''} ${stu?.fullName || ''} ${stu?.studentCode || ''} ${owner?.fullName || ''} ${br?.companyName || ''}`.toLowerCase();
+        const hay = `${task.title} ${task.description} ${task.groupName || ''} ${stu?.fullName || ''} ${stu?.studentCode || ''} ${stu?.studyGroup || ''} ${owner?.fullName || ''} ${br?.companyName || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -325,6 +528,8 @@ export function TasksPage() {
     adminBranch,
     adminDept,
     adminOwnerRole,
+    adminStudent,
+    adminStudyGroup,
     adminTeacher,
     currentUser?.id,
     getBranchById,
@@ -341,7 +546,23 @@ export function TasksPage() {
     teacherViewTab,
   ]);
 
-  // Summary statistics (for Student 8 cards + Mentor/Teacher/Admin overview)
+  // Task-grouped roster for Mentors & Teachers (shows submitted vs unsubmitted per task!)
+  const taskRoster = useMemo(() => {
+    const map = new Map<string, { task: TaskItem; items: Array<{ ta: TaskAssignment; task: TaskItem }> }>();
+    filteredItems.forEach((row) => {
+      const existing = map.get(row.task.id);
+      if (existing) {
+        existing.items.push(row);
+      } else {
+        map.set(row.task.id, { task: row.task, items: [row] });
+      }
+    });
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.task.createdAt).getTime() - new Date(a.task.createdAt).getTime()
+    );
+  }, [filteredItems]);
+
+  // Summary statistics
   const stats = useMemo(() => {
     const base = isTeacher
       ? scopedItems.filter((r) =>
@@ -352,11 +573,13 @@ export function TasksPage() {
       : scopedItems;
 
     let unsubmitted = 0;
+    let dueSoon = 0;
     let submittedAny = 0;
     let waitingReview = 0;
     let revision = 0;
     let approved = 0;
     let overdue = 0;
+    let extensions = 0;
     let earnedScore = 0;
     let totalMaxScore = 0;
 
@@ -365,20 +588,24 @@ export function TasksPage() {
       if (ta.latestScore !== undefined) earnedScore += ta.latestScore;
       if (ta.versions.length > 0) submittedAny += 1;
       if (['assigned', 'in_progress', 'late'].includes(ta.status)) unsubmitted += 1;
-      if (ta.status === 'submitted') waitingReview += 1;
+      if (isDueSoon(ta, task)) dueSoon += 1;
+      if (ta.status === 'submitted' || ta.status === 'resubmitted') waitingReview += 1;
       if (ta.status === 'revision_requested') revision += 1;
       if (ta.status === 'approved') approved += 1;
       if (isOverdue(ta, task)) overdue += 1;
+      if (hasPendingExtension(ta)) extensions += 1;
     }
 
     return {
       total: base.length,
       unsubmitted,
+      dueSoon,
       submittedAny,
       waitingReview,
       revision,
       approved,
       overdue,
+      extensions,
       earnedScore: Number(earnedScore.toFixed(2)),
       totalMaxScore: Number(totalMaxScore.toFixed(2)),
     };
@@ -420,7 +647,7 @@ export function TasksPage() {
   if (!currentUser) return null;
 
   const pageTitle = isStudent
-    ? 'งานที่ได้รับมอบหมายและส่งงาน'
+    ? 'งานที่ได้รับมอบหมาย'
     : isMentor
     ? 'มอบหมายงานและตรวจงาน'
     : isTeacher
@@ -428,12 +655,12 @@ export function TasksPage() {
     : 'ภาพรวมและตรวจสอบการมอบหมายงาน';
 
   const pageSubtitle = isStudent
-    ? 'ดูรายละเอียดงาน ส่งผลงานได้หลายรูปแบบ ติดตามสถานะ ตรวจคะแนน และขอขยายเวลาส่งงาน'
+    ? 'ดูรายละเอียดงาน ส่งผลงานได้หลายรูปแบบ แก้ไขก่อนตรวจ ติดตามสถานะ คะแนนสะสม และขอขยายเวลาส่งงาน'
     : isMentor
-    ? 'มอบหมายงานรายบุคคลหรือรายกลุ่มให้นักศึกษาในความดูแล ตรวจผลงาน ให้คะแนน และอนุมัติขยายเวลา'
+    ? 'มอบหมายงานรายบุคคลหรือรายกลุ่มให้นักศึกษาในความดูแล ตรวจผลงาน ให้คะแนน และพิจารณาขยายเวลา'
     : isTeacher
-    ? 'มอบหมายงานด้านการเรียนและการนิเทศ พร้อมติดตามความคืบหน้างานจากสถานประกอบการแบบอ่านอย่างเดียว'
-    : 'ตรวจสอบภาพรวมการมอบหมายงาน สถิติการส่งงาน และประวัติการตรวจงานทั้งระบบ (อ่านอย่างเดียว)';
+    ? 'มอบหมายงานด้านวิชาการและติดตามงานจากสถานประกอบการแบบอ่านอย่างเดียว'
+    : 'ตรวจสอบภาพรวมการมอบหมายงาน กรองตามนักศึกษา สาขา กลุ่มเรียน สถานประกอบการ และส่งออกรายงาน (อ่านอย่างเดียว)';
 
   const openCreateModal = () => {
     setTitle('');
@@ -443,12 +670,35 @@ export function TasksPage() {
     setGroupName('');
     setDueAt(new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16));
     setMaxScore(20);
-    setAllowedFormats(['text', 'image', 'pdf', 'word', 'excel', 'link']);
+    setAllowedFormats(['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'link']);
     setAllowResubmission(true);
     setSelectedStudents([]);
     setCreateFiles([]);
+    setUploadProgress({ percent: 0, label: '' });
     if (createFileRef.current) createFileRef.current.value = '';
     setCreateOpen(true);
+  };
+
+  const openSubmitModal = (ta: TaskAssignment, task: TaskItem) => {
+    const latestVer = ta.versions[ta.versions.length - 1];
+    const isPreReviewEdit =
+      Boolean(latestVer) &&
+      (ta.status === 'submitted' || ta.status === 'resubmitted') &&
+      !latestVer.reviewedAt;
+
+    setSubmitTarget({ ta, task, isPreReviewEdit });
+    if (isPreReviewEdit && latestVer) {
+      setSubNote(latestVer.note || '');
+      setSubUrl(latestVer.submissionUrl || '');
+      setSubExistingFiles(latestVer.files ?? []);
+    } else {
+      setSubNote('');
+      setSubUrl('');
+      setSubExistingFiles([]);
+    }
+    setSubFiles([]);
+    setUploadProgress({ percent: 0, label: '' });
+    if (subFileRef.current) subFileRef.current.value = '';
   };
 
   const handlePickFiles = (
@@ -458,7 +708,7 @@ export function TasksPage() {
     const picked = Array.from(e.target.files ?? []);
     const valid: File[] = [];
     for (const f of picked) {
-      const err = validateUploadFile(f, ALLOWED_TASK_MIME);
+      const err = validateTaskFile(f);
       if (err) {
         toast('error', err);
       } else {
@@ -480,6 +730,7 @@ export function TasksPage() {
       return;
     }
     setBusy(true);
+    setUploadProgress({ percent: 0, label: createFiles.length > 0 ? 'กำลังเตรียมไฟล์...' : 'กำลังบันทึก...' });
     try {
       const res = await createTask({
         title,
@@ -493,8 +744,12 @@ export function TasksPage() {
         allowResubmission,
         files: createFiles,
         assignedStudentIds: selectedStudents,
+        onProgress: (percent, label) => setUploadProgress({ percent, label }),
       });
-      if (res.ok) setCreateOpen(false);
+      if (res.ok) {
+        setCreateOpen(false);
+        setUploadProgress({ percent: 0, label: '' });
+      }
     } finally {
       setBusy(false);
     }
@@ -503,22 +758,31 @@ export function TasksPage() {
   const handleSubmitWork = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!submitTarget) return;
-    if (!subNote.trim() && subFiles.length === 0 && !subUrl.trim()) {
-      toast('error', 'กรุณากรอกข้อความ แนบไฟล์ หรือใส่ลิงก์ผลงานอย่างน้อย 1 อย่าง');
+    if (!subNote.trim() && subFiles.length === 0 && subExistingFiles.length === 0 && !subUrl.trim()) {
+      toast('error', 'กรุณากรอกข้อความ แนบไฟล์ หรือใส่ลิงก์ผลงานอย่างน้อย 1 รายการ');
+      return;
+    }
+    if (subUrl.trim() && !isSafeHttpUrl(subUrl)) {
+      toast('error', 'ลิงก์ผลงานต้องขึ้นต้นด้วย https:// หรือ http:// เท่านั้น');
       return;
     }
     setBusy(true);
+    setUploadProgress({ percent: 0, label: subFiles.length > 0 ? 'กำลังเตรียมอัปโหลดไฟล์...' : 'กำลังส่งงาน...' });
     try {
       const res = await submitTaskVersion(submitTarget.ta.id, {
         note: subNote,
         submissionUrl: subUrl,
         files: subFiles,
+        existingFiles: subExistingFiles,
+        onProgress: (percent, label) => setUploadProgress({ percent, label }),
       });
       if (res.ok) {
         setSubmitTarget(null);
         setSubNote('');
         setSubUrl('');
         setSubFiles([]);
+        setSubExistingFiles([]);
+        setUploadProgress({ percent: 0, label: '' });
       }
     } finally {
       setBusy(false);
@@ -555,22 +819,88 @@ export function TasksPage() {
       return;
     }
     setBusy(true);
+    setUploadProgress({ percent: 0, label: feedbackFiles.length > 0 ? 'กำลังอัปโหลดไฟล์ตอบกลับ...' : 'กำลังบันทึก...' });
     try {
       const res = await reviewTaskSubmission(
         reviewTarget.ta.id,
         status,
         score,
         feedback,
-        feedbackFiles
+        feedbackFiles,
+        (percent, label) => setUploadProgress({ percent, label })
       );
       if (res.ok) {
         setReviewTarget(null);
         setFeedback('');
         setFeedbackFiles([]);
+        setUploadProgress({ percent: 0, label: '' });
       }
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleExportCsv = () => {
+    const headers = [
+      'ชื่องาน',
+      'ประเภทงาน',
+      'รูปแบบ',
+      'ผู้มอบหมาย',
+      'นักศึกษา',
+      'รหัสนักศึกษา',
+      'สาขาวิชา',
+      'กลุ่มเรียน',
+      'สถานประกอบการ',
+      'กำหนดส่ง',
+      'สถานะ',
+      'จำนวนเวอร์ชันที่ส่ง',
+      'คะแนนที่ได้',
+      'คะแนนเต็ม',
+      'ส่งล่าสุดเมื่อ',
+    ];
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const lines = [headers.map(esc).join(',')];
+
+    filteredItems.forEach(({ ta, task }) => {
+      const owner = getProfileById(task.mentorId);
+      const stu = getProfileById(ta.studentId);
+      const mm = mentorMatches.find((m) => m.studentId === ta.studentId && m.status === 'accepted');
+      const br = mm ? getBranchById(mm.companyBranchId) : undefined;
+      const latest = ta.versions[ta.versions.length - 1];
+      const effectiveDue = ta.extendedDueAt ?? task.dueAt;
+      lines.push(
+        [
+          task.title,
+          task.ownerRole === 'teacher' ? 'งานครูนิเทศ' : 'งานพี่เลี้ยง',
+          task.assignmentMode === 'group' ? `งานกลุ่ม${task.groupName ? ` (${task.groupName})` : ''}` : 'รายบุคคล',
+          owner?.fullName || '',
+          stu?.fullName || '',
+          stu?.studentCode || '',
+          stu?.department || '',
+          stu?.studyGroup || '',
+          br?.companyName || '',
+          `${formatThaiDate(effectiveDue)} ${formatThaiTime(effectiveDue)}`,
+          getStatusPlainLabel(ta, task),
+          ta.versions.length,
+          ta.latestScore ?? '',
+          task.maxScore,
+          latest ? `${formatThaiDate(latest.submittedAt)} ${formatThaiTime(latest.submittedAt)}` : '',
+        ]
+          .map(esc)
+          .join(',')
+      );
+    });
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `smart-internship-tasks-report-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast('success', 'ส่งออกรายงานสรุปเรียบร้อยแล้ว');
   };
 
   const teachersList = profiles.filter((p) => p.role === 'teacher');
@@ -633,21 +963,99 @@ export function TasksPage() {
     );
   };
 
+  const renderSummaryCards = () => {
+    if (isStudent) {
+      const cards: Array<{ key: StatusFilter; label: string; value: number; cls: string }> = [
+        { key: 'all', label: 'งานทั้งหมด', value: stats.total, cls: 'text-[#172033]' },
+        { key: 'unsubmitted', label: 'งานที่ยังไม่ได้ส่ง', value: stats.unsubmitted, cls: 'text-[#475569]' },
+        { key: 'due_soon', label: 'งานใกล้ครบกำหนด', value: stats.dueSoon, cls: 'text-[#DC2626]' },
+        { key: 'submitted_any', label: 'ส่งงานแล้ว', value: stats.submittedAny, cls: 'text-[#2563EB]' },
+        { key: 'revision_requested', label: 'งานที่ต้องแก้ไข', value: stats.revision, cls: 'text-[#D97706]' },
+        { key: 'approved', label: 'ตรวจงานแล้ว', value: stats.approved, cls: 'text-[#059669]' },
+      ];
+      return (
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+          {cards.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              onClick={() => setStatusFilter(c.key)}
+              className={`text-left rounded-xl border p-3 transition-colors cursor-pointer ${
+                statusFilter === c.key
+                  ? 'border-[#2563EB] bg-gradient-to-br from-[#EFF6FF] to-[#FDF2F8]'
+                  : 'border-[#E6EAF2] bg-white hover:bg-[#F8FAFC]'
+              }`}
+            >
+              <div className="text-[11px] text-[#5B677D] truncate">{c.label}</div>
+              <div className={`text-xl font-bold tabular-nums mt-0.5 ${c.cls}`}>{c.value}</div>
+            </button>
+          ))}
+          <div className="rounded-xl border border-[#FBCFE8] bg-[#FDF2F8] p-3">
+            <div className="text-[11px] text-[#9D174D] truncate">คะแนนสะสม</div>
+            <div className="text-lg font-bold tabular-nums text-[#DB2777] mt-0.5">
+              {stats.earnedScore}/{stats.totalMaxScore}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const cards: Array<{ key: StatusFilter; label: string; value: number; cls: string }> = [
+      { key: 'all', label: 'รายการทั้งหมด', value: stats.total, cls: 'text-[#172033]' },
+      { key: 'unsubmitted', label: 'ยังไม่ได้ส่ง', value: stats.unsubmitted, cls: 'text-[#475569]' },
+      { key: 'submitted', label: 'รอตรวจงาน', value: stats.waitingReview, cls: 'text-[#2563EB]' },
+      { key: 'revision_requested', label: 'ต้องแก้ไข', value: stats.revision, cls: 'text-[#D97706]' },
+      { key: 'approved', label: 'ตรวจงานแล้ว', value: stats.approved, cls: 'text-[#059669]' },
+      { key: 'extension_requested', label: 'ขอขยายเวลา', value: stats.extensions, cls: 'text-[#DB2777]' },
+    ];
+    return (
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        {cards.map((c) => (
+          <button
+            key={c.key}
+            type="button"
+            onClick={() => setStatusFilter(c.key)}
+            className={`text-left rounded-xl border p-3 transition-colors cursor-pointer ${
+              statusFilter === c.key
+                ? 'border-[#2563EB] bg-gradient-to-br from-[#EFF6FF] to-[#FDF2F8]'
+                : 'border-[#E6EAF2] bg-white hover:bg-[#F8FAFC]'
+            }`}
+          >
+            <div className="text-[11px] text-[#5B677D] truncate">{c.label}</div>
+            <div className={`text-xl font-bold tabular-nums mt-0.5 ${c.cls}`}>{c.value}</div>
+          </button>
+        ))}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
         title={pageTitle}
         subtitle={pageSubtitle}
         actions={
-          canCreate && (
-            <button
-              type="button"
-              onClick={openCreateModal}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-            >
-              <Plus size={15} /> {isTeacher ? 'มอบหมายงานนิเทศ' : 'มอบหมายงานใหม่'}
-            </button>
-          )
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={filteredItems.length === 0}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#FBCFE8] bg-[#FDF2F8] hover:bg-[#FCE7F3] disabled:opacity-50 text-[#9D174D] text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <FileSpreadsheet size={15} /> ส่งออกรายงาน (CSV)
+              </button>
+            )}
+            {canCreate && (
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <Plus size={15} /> {isTeacher ? 'มอบหมายงานนิเทศ' : 'มอบหมายงานใหม่'}
+              </button>
+            )}
+          </div>
         }
       />
 
@@ -679,44 +1087,8 @@ export function TasksPage() {
         </div>
       )}
 
-      {/* Summary KPI Cards (Student shows all 8 required stats; others show key stats) */}
-      <div className={`grid gap-3 ${isStudent ? 'grid-cols-2 sm:grid-cols-4 lg:grid-cols-8' : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'}`}>
-        {[
-          { key: 'all' as StatusFilter, label: 'งานทั้งหมด', value: stats.total, cls: 'text-[#172033]' },
-          { key: 'unsubmitted' as StatusFilter, label: 'ยังไม่ได้ส่ง', value: stats.unsubmitted, cls: 'text-[#475569]' },
-          { key: 'submitted_any' as StatusFilter, label: 'ส่งแล้ว', value: stats.submittedAny, cls: 'text-[#2563EB]' },
-          { key: 'submitted' as StatusFilter, label: 'รอตรวจ', value: stats.waitingReview, cls: 'text-[#1D4ED8]' },
-          { key: 'revision_requested' as StatusFilter, label: 'ต้องแก้ไข', value: stats.revision, cls: 'text-[#D97706]' },
-          { key: 'approved' as StatusFilter, label: 'ตรวจผ่านแล้ว', value: stats.approved, cls: 'text-[#059669]' },
-          ...(isStudent
-            ? [
-                { key: 'overdue' as StatusFilter, label: 'เลยกำหนดส่ง', value: stats.overdue, cls: 'text-[#DC2626]' },
-              ]
-            : []),
-        ].map((c) => (
-          <button
-            key={c.key}
-            type="button"
-            onClick={() => setStatusFilter(c.key)}
-            className={`text-left rounded-xl border p-3 transition-colors cursor-pointer ${
-              statusFilter === c.key
-                ? 'border-[#2563EB] bg-gradient-to-br from-[#EFF6FF] to-[#FDF2F8]'
-                : 'border-[#E6EAF2] bg-white hover:bg-[#F8FAFC]'
-            }`}
-          >
-            <div className="text-[11px] text-[#5B677D] truncate">{c.label}</div>
-            <div className={`text-xl font-bold tabular-nums mt-0.5 ${c.cls}`}>{c.value}</div>
-          </button>
-        ))}
-        {isStudent && (
-          <div className="rounded-xl border border-[#FBCFE8] bg-[#FDF2F8] p-3">
-            <div className="text-[11px] text-[#9D174D] truncate">คะแนนที่ได้รับ</div>
-            <div className="text-lg font-bold tabular-nums text-[#DB2777] mt-0.5">
-              {stats.earnedScore}/{stats.totalMaxScore}
-            </div>
-          </div>
-        )}
-      </div>
+      {/* Summary KPI Cards */}
+      {renderSummaryCards()}
 
       {/* Filters & Search */}
       <div className="bg-white rounded-xl border border-[#E6EAF2] p-3.5 flex flex-col gap-3">
@@ -727,7 +1099,7 @@ export function TasksPage() {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="ค้นหาชื่องาน นักศึกษา รหัสนักศึกษา หรือสถานประกอบการ..."
+              placeholder="ค้นหาชื่องาน นักศึกษา รหัสนักศึกษา กลุ่มเรียน หรือสถานประกอบการ..."
               className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-[#E6EAF2] focus:outline-none focus:border-[#2563EB]"
             />
           </div>
@@ -749,12 +1121,39 @@ export function TasksPage() {
           >
             <option value="all">สถานะทั้งหมด</option>
             <option value="unsubmitted">ยังไม่ได้ส่ง</option>
-            <option value="submitted_any">ส่งแล้ว</option>
-            <option value="submitted">รอตรวจ</option>
+            <option value="in_progress">กำลังดำเนินการ</option>
+            <option value="due_soon">ใกล้ครบกำหนด</option>
+            <option value="submitted_any">ส่งงานแล้ว (ทั้งหมด)</option>
+            <option value="submitted">รอตรวจงาน</option>
+            <option value="resubmitted">ส่งแก้ไขแล้ว</option>
             <option value="revision_requested">ต้องแก้ไข</option>
-            <option value="approved">ตรวจผ่านแล้ว</option>
-            <option value="overdue">เลยกำหนดส่ง</option>
+            <option value="approved">ตรวจงานแล้ว</option>
+            <option value="overdue">ส่งงานล่าช้า / เลยกำหนด</option>
+            <option value="extension_requested">ขอขยายเวลา</option>
+            {isAdmin && <option value="issues">ปัญหาการส่งงาน (เลยกำหนด/แก้ไข/ขอขยาย)</option>}
           </select>
+          {(isMentor || isTeacher) && (
+            <div className="inline-flex rounded-lg border border-[#E6EAF2] p-0.5 bg-[#F8FAFC] shrink-0">
+              <button
+                type="button"
+                onClick={() => setOwnerDisplayMode('assignments')}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                  ownerDisplayMode === 'assignments' ? 'bg-white text-[#1D4ED8] shadow-xs' : 'text-[#5B677D]'
+                }`}
+              >
+                รายรายการ
+              </button>
+              <button
+                type="button"
+                onClick={() => setOwnerDisplayMode('roster')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold cursor-pointer ${
+                  ownerDisplayMode === 'roster' ? 'bg-white text-[#DB2777] shadow-xs' : 'text-[#5B677D]'
+                }`}
+              >
+                <ListChecks size={13} /> สรุปผู้ส่ง
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => refreshAllData()}
@@ -765,7 +1164,17 @@ export function TasksPage() {
         </div>
 
         {isAdmin && (
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 lg:grid-cols-6 gap-2">
+            <select
+              value={adminStudent}
+              onChange={(e) => setAdminStudent(e.target.value)}
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-[#E6EAF2] bg-white"
+            >
+              <option value="all">ทุกนักศึกษา</option>
+              {allStudentsList.map((s) => (
+                <option key={s.id} value={s.id}>{s.fullName}</option>
+              ))}
+            </select>
             <select
               value={adminDept}
               onChange={(e) => setAdminDept(e.target.value)}
@@ -774,6 +1183,16 @@ export function TasksPage() {
               <option value="all">ทุกสาขาวิชา</option>
               {DEPARTMENTS.map((d) => (
                 <option key={d} value={d}>{d}</option>
+              ))}
+            </select>
+            <select
+              value={adminStudyGroup}
+              onChange={(e) => setAdminStudyGroup(e.target.value)}
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-[#E6EAF2] bg-white"
+            >
+              <option value="all">ทุกกลุ่มเรียน</option>
+              {studyGroupOptions.map((g) => (
+                <option key={g} value={g}>{g}</option>
               ))}
             </select>
             <select
@@ -829,7 +1248,7 @@ export function TasksPage() {
         </div>
       )}
 
-      {/* Explicit Loading State */}
+      {/* Loading State */}
       {isLoadingData && filteredItems.length === 0 && !tasksLoadError && (
         <div className="bg-white rounded-xl border border-[#E6EAF2] p-12 flex flex-col items-center justify-center gap-3 text-[#5B677D]">
           <Loader2 size={28} className="animate-spin text-[#2563EB]" />
@@ -837,7 +1256,7 @@ export function TasksPage() {
         </div>
       )}
 
-      {/* Explicit Empty State (NEVER blank!) */}
+      {/* Empty State */}
       {!isLoadingData && !tasksLoadError && filteredItems.length === 0 && (
         <div className="bg-white rounded-xl border border-[#E6EAF2] p-12 flex flex-col items-center justify-center gap-3 text-center">
           <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#EFF6FF] to-[#FDF2F8] flex items-center justify-center text-[#2563EB]">
@@ -858,178 +1277,276 @@ export function TasksPage() {
         </div>
       )}
 
-      {/* Task List Cards */}
-      <div className="space-y-3.5">
-        {filteredItems.map(({ ta, task }) => {
-          const owner = getProfileById(task.mentorId);
-          const stu = getProfileById(ta.studentId);
-          const effectiveDue = ta.extendedDueAt ?? task.dueAt;
-          const statusMeta = getAssignmentStatusMeta(ta, task);
-          const isTaskOwner = task.mentorId === currentUser.id && (isMentor || isTeacher);
-          const dueSoon = isDueSoon(ta, task);
-          const canSubmitThis =
-            isStudent &&
-            ta.studentId === currentUser.id &&
-            ta.status !== 'approved' &&
-            (ta.versions.length === 0 || task.allowResubmission || ta.status === 'revision_requested');
-          const latestVer = ta.versions[ta.versions.length - 1];
-
-          return (
-            <div
-              key={ta.id}
-              className="bg-white rounded-xl border border-[#E6EAF2] hover:border-[#93C5FD] transition-colors p-4 sm:p-5 space-y-3"
-            >
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
-                    <span
-                      className={
-                        task.ownerRole === 'teacher'
-                          ? 'inline-flex items-center gap-1 text-[#DB2777]'
-                          : 'inline-flex items-center gap-1 text-[#2563EB]'
-                      }
-                    >
-                      {task.ownerRole === 'teacher' ? <GraduationCap size={13} /> : <Building2 size={13} />}
-                      {task.ownerRole === 'teacher' ? 'งานจากครูนิเทศ' : 'งานจากสถานประกอบการ'}
-                    </span>
-                    <span className="text-[#CBD5E1]">·</span>
-                    <span className="inline-flex items-center gap-1 text-[#5B677D]">
-                      {task.assignmentMode === 'group' ? <Users size={12} /> : <UserIcon size={12} />}
-                      {task.assignmentMode === 'group'
-                        ? task.groupName
-                          ? `งานกลุ่ม: ${task.groupName}`
-                          : `งานกลุ่ม (${task.assignedStudentIds.length} คน)`
-                        : 'งานรายบุคคล'}
-                    </span>
-                    {dueSoon && (
-                      <>
-                        <span className="text-[#CBD5E1]">·</span>
-                        <span className="text-[#D97706] font-semibold">ใกล้ครบกำหนด</span>
-                      </>
+      {/* Mentor/Teacher Task-Grouped Submission Roster View */}
+      {(isMentor || isTeacher) && ownerDisplayMode === 'roster' && taskRoster.length > 0 && (
+        <div className="space-y-4">
+          {taskRoster.map(({ task, items }) => {
+            const submittedRows = items.filter((r) => r.ta.versions.length > 0);
+            const missingRows = items.filter((r) => r.ta.versions.length === 0);
+            return (
+              <div key={task.id} className="bg-white rounded-xl border border-[#E6EAF2] overflow-hidden">
+                <div className="px-4 py-3.5 bg-gradient-to-r from-[#EFF6FF] to-[#FDF2F8] border-b border-[#E6EAF2] flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-[#172033]">{task.title}</div>
+                    <div className="text-[11px] text-[#5B677D]">
+                      กำหนดส่ง {formatThaiDate(task.dueAt)} {formatThaiTime(task.dueAt)} น. · คะแนนเต็ม {task.maxScore}
+                      {task.assignmentMode === 'group' ? ` · งานกลุ่ม${task.groupName ? ` (${task.groupName})` : ''}` : ''}
+                    </div>
+                  </div>
+                  <div className="text-xs font-semibold flex gap-3">
+                    <span className="text-[#059669]">ส่งแล้ว {submittedRows.length}</span>
+                    <span className="text-[#DC2626]">ยังไม่ส่ง {missingRows.length}</span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#E6EAF2]">
+                  <div className="p-3.5 space-y-2">
+                    <div className="text-xs font-semibold text-[#059669]">รายชื่อผู้ส่งงานแล้ว ({submittedRows.length})</div>
+                    {submittedRows.length === 0 ? (
+                      <p className="text-[11px] text-[#94A3B8]">ยังไม่มีนักศึกษาส่งงาน</p>
+                    ) : (
+                      submittedRows.map(({ ta }) => {
+                        const stu = getProfileById(ta.studentId);
+                        const meta = getAssignmentStatusMeta(ta, task);
+                        return (
+                          <button
+                            key={ta.id}
+                            type="button"
+                            onClick={() => setDetailAssignmentId(ta.id)}
+                            className="w-full flex items-center justify-between gap-2 rounded-lg border border-[#E6EAF2] px-3 py-2 text-left text-xs hover:bg-[#F8FAFC] cursor-pointer"
+                          >
+                            <span className="font-medium text-[#172033] truncate">{stu?.fullName || '—'}</span>
+                            <StatusText tone={meta.tone} label={meta.label} />
+                          </button>
+                        );
+                      })
                     )}
                   </div>
+                  <div className="p-3.5 space-y-2">
+                    <div className="text-xs font-semibold text-[#DC2626]">รายชื่อผู้ที่ยังไม่ได้ส่ง ({missingRows.length})</div>
+                    {missingRows.length === 0 ? (
+                      <p className="text-[11px] text-[#059669]">นักศึกษาส่งงานครบทุกคนแล้ว</p>
+                    ) : (
+                      missingRows.map(({ ta }) => {
+                        const stu = getProfileById(ta.studentId);
+                        const meta = getAssignmentStatusMeta(ta, task);
+                        return (
+                          <button
+                            key={ta.id}
+                            type="button"
+                            onClick={() => setDetailAssignmentId(ta.id)}
+                            className="w-full flex items-center justify-between gap-2 rounded-lg border border-[#E6EAF2] px-3 py-2 text-left text-xs hover:bg-[#F8FAFC] cursor-pointer"
+                          >
+                            <span className="font-medium text-[#172033] truncate">{stu?.fullName || '—'}</span>
+                            <StatusText tone={meta.tone} label={meta.label} />
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
+      {/* Standard Assignment List Cards */}
+      {(!(isMentor || isTeacher) || ownerDisplayMode === 'assignments') && (
+        <div className="space-y-3.5">
+          {filteredItems.map(({ ta, task }) => {
+            const owner = getProfileById(task.mentorId);
+            const stu = getProfileById(ta.studentId);
+            const effectiveDue = ta.extendedDueAt ?? task.dueAt;
+            const statusMeta = getAssignmentStatusMeta(ta, task);
+            const isTaskOwner = task.mentorId === currentUser.id && (isMentor || isTeacher);
+            const dueSoon = isDueSoon(ta, task);
+            const latestVer = ta.versions[ta.versions.length - 1];
+            const isPreReviewEdit =
+              Boolean(latestVer) &&
+              (ta.status === 'submitted' || ta.status === 'resubmitted') &&
+              !latestVer.reviewedAt;
+            const canSubmitThis =
+              isStudent &&
+              ta.studentId === currentUser.id &&
+              ta.status !== 'approved' &&
+              (ta.versions.length === 0 || isPreReviewEdit || task.allowResubmission || ta.status === 'revision_requested');
+
+            return (
+              <div
+                key={ta.id}
+                className="bg-white rounded-xl border border-[#E6EAF2] hover:border-[#93C5FD] transition-colors p-4 sm:p-5 space-y-3"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+                      <span
+                        className={
+                          task.ownerRole === 'teacher'
+                            ? 'inline-flex items-center gap-1 text-[#DB2777]'
+                            : 'inline-flex items-center gap-1 text-[#2563EB]'
+                        }
+                      >
+                        {task.ownerRole === 'teacher' ? <GraduationCap size={13} /> : <Building2 size={13} />}
+                        {task.ownerRole === 'teacher' ? 'งานจากครูนิเทศ' : 'งานจากสถานประกอบการ'}
+                      </span>
+                      <span className="text-[#CBD5E1]">·</span>
+                      <span className="inline-flex items-center gap-1 text-[#5B677D]">
+                        {task.assignmentMode === 'group' ? <Users size={12} /> : <UserIcon size={12} />}
+                        {task.assignmentMode === 'group'
+                          ? task.groupName
+                            ? `งานกลุ่ม: ${task.groupName}`
+                            : `งานกลุ่ม (${task.assignedStudentIds.length} คน)`
+                          : 'งานรายบุคคล'}
+                      </span>
+                      {dueSoon && (
+                        <>
+                          <span className="text-[#CBD5E1]">·</span>
+                          <span className="text-[#DC2626] font-semibold">ใกล้ครบกำหนด</span>
+                        </>
+                      )}
+                      {hasPendingExtension(ta) && (
+                        <>
+                          <span className="text-[#CBD5E1]">·</span>
+                          <span className="text-[#DB2777] font-semibold">ขอขยายเวลา</span>
+                        </>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setDetailAssignmentId(ta.id)}
+                      className="text-left text-base font-semibold text-[#172033] hover:text-[#2563EB] cursor-pointer"
+                    >
+                      {task.title}
+                    </button>
+
+                    <p className="text-xs text-[#5B677D] flex flex-wrap gap-x-2 gap-y-0.5">
+                      <span>ผู้มอบหมาย: {owner?.fullName || '—'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>ครบกำหนด {formatThaiDate(effectiveDue)} {formatThaiTime(effectiveDue)} น.</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">คะแนนเต็ม {task.maxScore}</span>
+                      {!isStudent && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-medium text-[#172033]">นักศึกษา: {stu?.fullName || '—'}</span>
+                        </>
+                      )}
+                    </p>
+                  </div>
+                  <div className="shrink-0">
+                    <StatusText tone={statusMeta.tone} label={statusMeta.label} />
+                  </div>
+                </div>
+
+                <p className="text-sm text-[#334155] line-clamp-2 leading-relaxed">{task.description}</p>
+
+                {hasPendingExtension(ta) && ta.extensionRequest && (
+                  <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-xs text-[#92400E] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      คำขอขยายเวลาถึง {formatThaiDate(ta.extensionRequest.requestedDueAt)} — {ta.extensionRequest.reason}
+                    </span>
+                    {isTaskOwner && (
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => reviewTaskExtension(ta.id, 'approved', extReviewNote)}
+                          className="px-2.5 py-1 rounded bg-[#059669] text-white font-semibold cursor-pointer"
+                        >
+                          อนุมัติขยายเวลา
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => reviewTaskExtension(ta.id, 'rejected', extReviewNote)}
+                          className="px-2.5 py-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] font-semibold cursor-pointer"
+                        >
+                          ไม่อนุมัติ
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="pt-2.5 border-t border-[#E6EAF2] flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setDetailAssignmentId(ta.id)}
-                    className="text-left text-base font-semibold text-[#172033] hover:text-[#2563EB] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E6EAF2] hover:bg-[#F8FAFC] text-xs font-semibold text-[#172033] cursor-pointer"
                   >
-                    {task.title}
+                    <Eye size={13} /> ดูรายละเอียด
                   </button>
 
-                  <p className="text-xs text-[#5B677D] flex flex-wrap gap-x-2 gap-y-0.5">
-                    <span>ผู้มอบหมาย: {owner?.fullName || '—'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>ครบกำหนด {formatThaiDate(effectiveDue)} {formatThaiTime(effectiveDue)} น.</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">คะแนนเต็ม {task.maxScore}</span>
-                    {!isStudent && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-medium text-[#172033]">นักศึกษา: {stu?.fullName || '—'}</span>
-                      </>
-                    )}
-                  </p>
-                </div>
-                <div className="shrink-0">
-                  <StatusText tone={statusMeta.tone} label={statusMeta.label} />
-                </div>
-              </div>
+                  {isStudent && ta.studentId === currentUser.id && (ta.status === 'assigned' || ta.status === 'late') && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => markTaskInProgress(ta.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1D4ED8] text-xs font-semibold cursor-pointer"
+                    >
+                      <PlayCircle size={13} /> เริ่มดำเนินการ
+                    </button>
+                  )}
 
-              <p className="text-sm text-[#334155] line-clamp-2 leading-relaxed">{task.description}</p>
+                  {canSubmitThis && (
+                    <button
+                      type="button"
+                      onClick={() => openSubmitModal(ta, task)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {isPreReviewEdit ? <Edit3 size={13} /> : <Upload size={13} />}
+                      {isPreReviewEdit
+                        ? 'แก้ไขงาน (ก่อนตรวจ)'
+                        : ta.versions.length > 0
+                        ? 'ส่งงานแก้ไขใหม่'
+                        : 'ส่งงาน'}
+                    </button>
+                  )}
 
-              {/* Extension alert for owner */}
-              {ta.extensionRequest && ta.extensionRequest.status === 'submitted' && (
-                <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-xs text-[#92400E] flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    คำขอขยายเวลาถึง {formatThaiDate(ta.extensionRequest.requestedDueAt)} — {ta.extensionRequest.reason}
-                  </span>
-                  {isTaskOwner && (
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => reviewTaskExtension(ta.id, 'approved', extReviewNote)}
-                        className="px-2.5 py-1 rounded bg-[#059669] text-white font-semibold cursor-pointer"
-                      >
-                        อนุมัติขยายเวลา
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => reviewTaskExtension(ta.id, 'rejected', extReviewNote)}
-                        className="px-2.5 py-1 rounded border border-[#FECACA] bg-white text-[#B91C1C] font-semibold cursor-pointer"
-                      >
-                        ไม่อนุมัติ
-                      </button>
-                    </div>
+                  {isStudent && ta.studentId === currentUser.id && ta.status !== 'approved' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExtTarget({ ta, task });
+                        setExtReason('');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#FBCFE8] bg-[#FDF2F8] text-xs font-semibold text-[#9D174D] cursor-pointer"
+                    >
+                      <Clock size={13} /> ขอขยายเวลา
+                    </button>
+                  )}
+
+                  {isTaskOwner && latestVer && ta.status !== 'approved' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReviewTarget({ ta, task });
+                        setScore(latestVer.score ?? task.maxScore);
+                        setFeedback(latestVer.feedback ?? '');
+                        setFeedbackFiles([]);
+                        setUploadProgress({ percent: 0, label: '' });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Check size={13} /> ตรวจงานและให้คะแนน
+                    </button>
+                  )}
+
+                  {ta.versions.length > 0 && (
+                    <span className="ml-auto text-[11px] text-[#64748B]">
+                      ส่งแล้ว {ta.versions.length} เวอร์ชัน
+                      {latestVer
+                        ? ` · ล่าสุด ${formatThaiDate(latestVer.submittedAt)} ${formatThaiTime(latestVer.submittedAt)} น.`
+                        : ''}
+                    </span>
                   )}
                 </div>
-              )}
-
-              <div className="pt-2.5 border-t border-[#E6EAF2] flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setDetailAssignmentId(ta.id)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E6EAF2] hover:bg-[#F8FAFC] text-xs font-semibold text-[#172033] cursor-pointer"
-                >
-                  <Eye size={13} /> ดูรายละเอียด
-                </button>
-
-                {canSubmitThis && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSubmitTarget({ ta, task });
-                      setSubNote('');
-                      setSubUrl('');
-                      setSubFiles([]);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold cursor-pointer"
-                  >
-                    <Upload size={13} /> {ta.versions.length > 0 ? 'ส่งงานแก้ไข' : 'ส่งงาน'}
-                  </button>
-                )}
-
-                {isStudent && ta.studentId === currentUser.id && ta.status !== 'approved' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setExtTarget({ ta, task });
-                      setExtReason('');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#FBCFE8] bg-[#FDF2F8] text-xs font-semibold text-[#9D174D] cursor-pointer"
-                  >
-                    <Clock size={13} /> ขอขยายเวลา
-                  </button>
-                )}
-
-                {isTaskOwner && latestVer && ta.status !== 'approved' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReviewTarget({ ta, task });
-                      setScore(latestVer.score ?? task.maxScore);
-                      setFeedback(latestVer.feedback ?? '');
-                      setFeedbackFiles([]);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs font-semibold cursor-pointer"
-                  >
-                    <Check size={13} /> ตรวจงานและให้คะแนน
-                  </button>
-                )}
-
-                {ta.versions.length > 0 && (
-                  <span className="ml-auto text-[11px] text-[#64748B]">
-                    ส่งแล้ว {ta.versions.length} ครั้ง
-                    {ta.latestScore !== undefined ? ` · ล่าสุด ${ta.latestScore}/${task.maxScore} คะแนน` : ''}
-                  </span>
-                )}
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Task Detail Modal */}
       <Modal
@@ -1046,11 +1563,15 @@ export function TasksPage() {
           const statusMeta = getAssignmentStatusMeta(ta, task);
           const isTaskOwner = task.mentorId === currentUser.id && (isMentor || isTeacher);
           const latestVer = ta.versions[ta.versions.length - 1];
+          const isPreReviewEdit =
+            Boolean(latestVer) &&
+            (ta.status === 'submitted' || ta.status === 'resubmitted') &&
+            !latestVer.reviewedAt;
           const canSubmitThis =
             isStudent &&
             ta.studentId === currentUser.id &&
             ta.status !== 'approved' &&
-            (ta.versions.length === 0 || task.allowResubmission || ta.status === 'revision_requested');
+            (ta.versions.length === 0 || isPreReviewEdit || task.allowResubmission || ta.status === 'revision_requested');
 
           return (
             <div className="space-y-4 text-xs">
@@ -1065,7 +1586,10 @@ export function TasksPage() {
                     ความสำคัญ: {PRIORITY_LABELS[task.priority]} · นักศึกษา: <strong className="text-[#172033]">{stu?.fullName || '—'}</strong>
                   </div>
                 </div>
-                <StatusText tone={statusMeta.tone} label={statusMeta.label} />
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasPendingExtension(ta) && <StatusText tone="amber" label="ขอขยายเวลา" />}
+                  <StatusText tone={statusMeta.tone} label={statusMeta.label} />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-[#F8FAFC] rounded-lg p-3 border border-[#E6EAF2]">
@@ -1085,9 +1609,9 @@ export function TasksPage() {
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-[#64748B]">คะแนน</div>
+                  <div className="text-[10px] text-[#64748B]">คะแนนเต็ม / ที่ได้</div>
                   <div className="font-semibold text-[#DB2777] mt-0.5 tabular-nums">
-                    {ta.latestScore !== undefined ? `${ta.latestScore}/` : 'เต็ม '}{task.maxScore}
+                    {ta.latestScore !== undefined ? `${ta.latestScore}/${task.maxScore}` : `เต็ม ${task.maxScore}`}
                   </div>
                 </div>
               </div>
@@ -1115,24 +1639,23 @@ export function TasksPage() {
 
               {task.attachments.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="font-semibold text-[#172033]">ไฟล์แนบจากผู้มอบหมาย</div>
+                  <div className="font-semibold text-[#172033]">ไฟล์ประกอบจากผู้มอบหมาย</div>
                   <div className="flex flex-wrap gap-2">
                     {task.attachments.map((att) => renderAttachmentChip(att, 'task-attachments'))}
                   </div>
                 </div>
               )}
 
-              {/* Teacher / Admin read-only indicator */}
               {((isTeacher && task.mentorId !== currentUser.id) || isAdmin) && (
                 <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-[11px] text-[#1E40AF]">
-                  โหมดติดตามและตรวจสอบ (อ่านอย่างเดียว) — เฉพาะผู้มอบหมายงานนี้เท่านั้นที่สามารถแก้ไขคะแนนหรือผลการตรวจได้
+                  โหมดติดตามและตรวจสอบ (อ่านอย่างเดียว) — เฉพาะผู้มอบหมายงานนี้เท่านั้นที่สามารถตรวจงานหรือแก้ไขคะแนนได้
                 </div>
               )}
 
               {/* Submission History */}
               <div className="space-y-2 pt-2 border-t border-[#E6EAF2]">
                 <div className="font-semibold text-[#172033]">
-                  ประวัติการส่งงาน ({ta.versions.length} เวอร์ชัน)
+                  ประวัติการส่งงาน ({ta.versions.length} เวอร์ชัน — เก็บหลักฐานเดิมครบถ้วน)
                 </div>
                 {ta.versions.length === 0 ? (
                   <p className="text-[#64748B] py-2">ยังไม่มีการส่งงานในรายการนี้</p>
@@ -1142,7 +1665,7 @@ export function TasksPage() {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-[#172033]">
                           เวอร์ชัน {v.versionNumber} · {formatThaiDate(v.submittedAt)} {formatThaiTime(v.submittedAt)} น.
-                          {v.isLate && <span className="ml-2 text-[#DC2626]">(ส่งล่าช้า)</span>}
+                          {v.isLate && <span className="ml-2 text-[#DC2626]">(ส่งงานล่าช้า)</span>}
                         </span>
                         {v.score !== undefined && (
                           <span className="font-mono font-semibold text-[#1D4ED8] tabular-nums">
@@ -1151,7 +1674,7 @@ export function TasksPage() {
                         )}
                       </div>
                       {v.note && <p className="text-[#334155] whitespace-pre-wrap">{v.note}</p>}
-                      {v.submissionUrl && (
+                      {v.submissionUrl && isSafeHttpUrl(v.submissionUrl) && (
                         <a
                           href={v.submissionUrl}
                           target="_blank"
@@ -1168,7 +1691,10 @@ export function TasksPage() {
                       )}
                       {(v.feedback || v.feedbackAttachments.length > 0) && (
                         <div className="rounded-lg bg-[#FDF2F8] border border-[#FBCFE8] p-2.5 space-y-1.5">
-                          <div className="text-[11px] font-semibold text-[#9D174D]">ความคิดเห็นจากผู้ตรวจ</div>
+                          <div className="text-[11px] font-semibold text-[#9D174D]">
+                            ข้อเสนอแนะจากผู้ตรวจ
+                            {v.reviewedAt ? ` · ${formatThaiDate(v.reviewedAt)} ${formatThaiTime(v.reviewedAt)} น.` : ''}
+                          </div>
                           {v.feedback && <p className="text-[#831843] whitespace-pre-wrap">{v.feedback}</p>}
                           {v.feedbackAttachments.length > 0 && (
                             <div className="flex flex-wrap gap-2">
@@ -1182,7 +1708,7 @@ export function TasksPage() {
                 )}
               </div>
 
-              {/* Extension requests history */}
+              {/* Extension requests */}
               {ta.extensionRequest && (
                 <div className="rounded-lg bg-[#FFFBEB] border border-[#FDE68A] p-3 space-y-2">
                   <div className="font-semibold text-[#92400E]">
@@ -1235,15 +1761,15 @@ export function TasksPage() {
                 {canSubmitThis && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setSubmitTarget({ ta, task });
-                      setSubNote('');
-                      setSubUrl('');
-                      setSubFiles([]);
-                    }}
+                    onClick={() => openSubmitModal(ta, task)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] text-white font-semibold cursor-pointer"
                   >
-                    <Upload size={14} /> {ta.versions.length > 0 ? 'ส่งงานฉบับแก้ไข' : 'ส่งงาน'}
+                    {isPreReviewEdit ? <Edit3 size={14} /> : <Upload size={14} />}
+                    {isPreReviewEdit
+                      ? 'แก้ไขงาน (ก่อนตรวจ)'
+                      : ta.versions.length > 0
+                      ? 'ส่งงานแก้ไขใหม่'
+                      : 'ส่งงาน'}
                   </button>
                 )}
                 {isTaskOwner && latestVer && ta.status !== 'approved' && (
@@ -1254,6 +1780,7 @@ export function TasksPage() {
                       setScore(latestVer.score ?? task.maxScore);
                       setFeedback(latestVer.feedback ?? '');
                       setFeedbackFiles([]);
+                      setUploadProgress({ percent: 0, label: '' });
                     }}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DB2777] text-white font-semibold cursor-pointer"
                   >
@@ -1302,11 +1829,11 @@ export function TasksPage() {
                 className="w-full px-3 py-2 rounded-lg border border-[#E6EAF2] bg-white"
               >
                 <option value="individual">รายบุคคล</option>
-                <option value="group">รายกลุ่ม</option>
+                <option value="group">รายกลุ่ม / หลายคน</option>
               </select>
             </div>
             <div>
-              <label className="block font-medium text-[#172033] mb-1">ความสำคัญ</label>
+              <label className="block font-medium text-[#172033] mb-1">ระดับความสำคัญ</label>
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as TaskItem['priority'])}
@@ -1388,7 +1915,7 @@ export function TasksPage() {
 
           <div>
             <label className="block font-medium text-[#172033] mb-1">
-              แนบไฟล์ประกอบจากผู้มอบหมาย (รูปภาพ/PDF/Word/Excel สูงสุด 5 MB ต่อไฟล์)
+              แนบไฟล์ตัวอย่าง/เอกสารประกอบ (รูปภาพ/PDF/Word/Excel/PowerPoint สูงสุด 5 MB ต่อไฟล์)
             </label>
             <input
               ref={createFileRef}
@@ -1398,22 +1925,10 @@ export function TasksPage() {
               onChange={(e) => handlePickFiles(e, setCreateFiles)}
               className="text-xs text-[#5B677D]"
             />
-            {createFiles.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 mt-2">
-                {createFiles.map((f, idx) => (
-                  <span key={`${f.name}-${idx}`} className="inline-flex items-center gap-1 rounded bg-[#EFF6FF] px-2 py-1 text-[11px] text-[#1D4ED8]">
-                    <FileText size={11} /> {f.name}
-                    <button
-                      type="button"
-                      onClick={() => setCreateFiles((prev) => prev.filter((_, i) => i !== idx))}
-                      className="text-[#DC2626] cursor-pointer"
-                    >
-                      <X size={11} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
+            <FilePreviewList
+              files={createFiles}
+              onRemove={(idx) => setCreateFiles((prev) => prev.filter((_, i) => i !== idx))}
+            />
           </div>
 
           <div>
@@ -1462,6 +1977,8 @@ export function TasksPage() {
             )}
           </div>
 
+          {busy && <UploadProgressBar percent={uploadProgress.percent} label={uploadProgress.label} />}
+
           <button
             type="submit"
             disabled={busy || matchedStudentsForCreator.length === 0}
@@ -1472,18 +1989,29 @@ export function TasksPage() {
         </form>
       </Modal>
 
-      {/* Submit Work Modal (Student ONLY) */}
+      {/* Submit / Pre-Review Edit Work Modal (Student ONLY) */}
       <Modal
         open={Boolean(submitTarget) && isStudent}
-        title={submitTarget ? `ส่งงาน: ${submitTarget.task.title}` : 'ส่งงาน'}
+        title={
+          submitTarget
+            ? submitTarget.isPreReviewEdit
+              ? `แก้ไขงาน (ก่อนตรวจ): ${submitTarget.task.title}`
+              : submitTarget.ta.versions.length > 0
+              ? `ส่งงานแก้ไขใหม่: ${submitTarget.task.title}`
+              : `ส่งงาน: ${submitTarget.task.title}`
+            : 'ส่งงาน'
+        }
         onClose={() => setSubmitTarget(null)}
+        maxWidth="max-w-2xl"
       >
         {submitTarget && (
           <form onSubmit={handleSubmitWork} className="space-y-4 text-xs">
+            <div className="rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] px-3 py-2 text-[#1E40AF] text-[11px]">
+              ต้องระบุข้อความ แนบไฟล์ หรือแนบลิงก์อย่างน้อย 1 รายการ (สามารถส่งเฉพาะข้อความ หรือเฉพาะไฟล์ได้) ระบบจะเก็บประวัติการส่งงานทุกเวอร์ชันโดยไม่ลบหลักฐานเดิม
+            </div>
+
             <div>
-              <label className="block font-medium text-[#172033] mb-1">
-                ข้อความอธิบายผลงาน {submitTarget.task.allowedFormats.includes('text') ? '' : '(ไม่บังคับ)'}
-              </label>
+              <label className="block font-medium text-[#172033] mb-1">ข้อความตอบกลับ / สรุปผลงาน</label>
               <textarea
                 rows={3}
                 placeholder="พิมพ์สรุปผลงานหรือหมายเหตุถึงผู้ตรวจ..."
@@ -1495,7 +2023,9 @@ export function TasksPage() {
 
             {submitTarget.task.allowedFormats.includes('link') && (
               <div>
-                <label className="block font-medium text-[#172033] mb-1">ลิงก์ผลงาน (https://...)</label>
+                <label className="block font-medium text-[#172033] mb-1">
+                  ลิงก์ผลงาน (Google Drive หรือเว็บไซต์ https://...)
+                </label>
                 <input
                   type="url"
                   placeholder="https://drive.google.com/..."
@@ -1506,10 +2036,36 @@ export function TasksPage() {
               </div>
             )}
 
-            {submitTarget.task.allowedFormats.some((f) => ['image', 'pdf', 'word', 'excel'].includes(f)) && (
+            {subExistingFiles.length > 0 && (
+              <div>
+                <div className="font-medium text-[#172033] mb-1">ไฟล์จากเวอร์ชันก่อนหน้า (คงไว้ในการส่งครั้งนี้)</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {subExistingFiles.map((att, idx) => (
+                    <span
+                      key={`${att.path || att.name}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1 text-[11px] text-[#334155]"
+                    >
+                      <Paperclip size={11} /> {att.name}
+                      <button
+                        type="button"
+                        onClick={() => setSubExistingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-[#DC2626] cursor-pointer"
+                        title="นำออกจากการส่งเวอร์ชันใหม่ (หลักฐานเวอร์ชันเดิมยังคงอยู่ในประวัติ)"
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {submitTarget.task.allowedFormats.some((f) =>
+              ['image', 'pdf', 'word', 'excel', 'powerpoint'].includes(f)
+            ) && (
               <div>
                 <label className="block font-medium text-[#172033] mb-1">
-                  แนบไฟล์ผลงาน (สูงสุด 5 MB ต่อไฟล์)
+                  แนบไฟล์ผลงาน (รูปภาพหลายรูป, PDF, Word, Excel, PowerPoint · สูงสุด 5 MB ต่อไฟล์)
                 </label>
                 <input
                   ref={subFileRef}
@@ -1519,31 +2075,21 @@ export function TasksPage() {
                   onChange={(e) => handlePickFiles(e, setSubFiles)}
                   className="text-xs text-[#5B677D]"
                 />
-                {subFiles.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-2">
-                    {subFiles.map((f, idx) => (
-                      <span key={`${f.name}-${idx}`} className="inline-flex items-center gap-1 rounded bg-[#EFF6FF] px-2 py-1 text-[11px] text-[#1D4ED8]">
-                        <FileText size={11} /> {f.name}
-                        <button
-                          type="button"
-                          onClick={() => setSubFiles((prev) => prev.filter((_, i) => i !== idx))}
-                          className="text-[#DC2626] cursor-pointer"
-                        >
-                          <X size={11} />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
+                <FilePreviewList
+                  files={subFiles}
+                  onRemove={(idx) => setSubFiles((prev) => prev.filter((_, i) => i !== idx))}
+                />
               </div>
             )}
+
+            {busy && <UploadProgressBar percent={uploadProgress.percent} label={uploadProgress.label} />}
 
             <button
               type="submit"
               disabled={busy}
               className="w-full py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
             >
-              {busy ? 'กำลังอัปโหลดและส่งงาน...' : 'ยืนยันการส่งงาน'}
+              {busy ? 'กำลังอัปโหลดและบันทึกการส่งงาน...' : 'ยืนยันการส่งงาน'}
             </button>
           </form>
         )}
@@ -1633,23 +2179,15 @@ export function TasksPage() {
                 onChange={(e) => handlePickFiles(e, setFeedbackFiles)}
                 className="text-xs text-[#5B677D]"
               />
-              {feedbackFiles.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 mt-2">
-                  {feedbackFiles.map((f, idx) => (
-                    <span key={`${f.name}-${idx}`} className="inline-flex items-center gap-1 rounded bg-[#FDF2F8] px-2 py-1 text-[11px] text-[#9D174D]">
-                      <FileText size={11} /> {f.name}
-                      <button
-                        type="button"
-                        onClick={() => setFeedbackFiles((prev) => prev.filter((_, i) => i !== idx))}
-                        className="text-[#DC2626] cursor-pointer"
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )}
+              <FilePreviewList
+                files={feedbackFiles}
+                onRemove={(idx) => setFeedbackFiles((prev) => prev.filter((_, i) => i !== idx))}
+                accentClass="bg-[#FDF2F8] border-[#FBCFE8] text-[#9D174D]"
+              />
             </div>
+
+            {busy && <UploadProgressBar percent={uploadProgress.percent} label={uploadProgress.label} />}
+
             <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
@@ -1665,7 +2203,7 @@ export function TasksPage() {
                 onClick={() => handleReview('approved')}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#059669] hover:bg-[#047857] text-white font-semibold cursor-pointer"
               >
-                <Check size={14} /> ตรวจผ่านและบันทึกคะแนน
+                <Check size={14} /> ตรวจงานแล้วและบันทึกคะแนน
               </button>
             </div>
           </div>

@@ -365,7 +365,7 @@ export interface DailyLog {
   updatedAt: string;
 }
 
-export type TaskSubmissionFormat = 'text' | 'image' | 'pdf' | 'word' | 'excel' | 'link';
+export type TaskSubmissionFormat = 'text' | 'image' | 'pdf' | 'word' | 'excel' | 'powerpoint' | 'link';
 
 export interface TaskAttachment {
   path?: string;
@@ -425,7 +425,7 @@ export interface TaskAssignment {
   id: string;
   taskId: string;
   studentId: string;
-  status: 'assigned' | 'in_progress' | 'submitted' | 'revision_requested' | 'approved' | 'late';
+  status: 'assigned' | 'in_progress' | 'submitted' | 'resubmitted' | 'revision_requested' | 'approved' | 'late';
   extendedDueAt?: string;
   latestScore?: number;
   versions: TaskSubmissionVersion[];
