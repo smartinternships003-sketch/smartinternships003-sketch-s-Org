@@ -26,15 +26,19 @@ import {
   FileSpreadsheet,
   ListChecks,
   Edit3,
+  ImagePlus,
+  FileUp,
+  Globe,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DEPARTMENTS, PRIORITY_LABELS, formatThaiDate, formatThaiTime } from '../data/constants';
-import { MAX_UPLOAD_BYTES } from '../lib/supabase';
+import { TASK_MAX_FILES, TASK_MAX_UPLOAD_BYTES } from '../lib/supabase';
 import { Modal, PageHeader, StatusText } from '../components/ui/Common';
 import type {
   TaskAssignment,
   TaskAttachment,
   TaskItem,
+  TaskLinkItem,
   TaskSubmissionFormat,
 } from '../types';
 
@@ -49,7 +53,9 @@ const ALLOWED_TASK_MIME = [
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'application/vnd.ms-powerpoint',
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/plain',
   'application/zip',
+  'application/x-zip-compressed',
 ];
 
 const ALLOWED_TASK_EXTS = [
@@ -58,8 +64,14 @@ const ALLOWED_TASK_EXTS = [
   'doc', 'docx',
   'xls', 'xlsx',
   'ppt', 'pptx',
+  'txt',
   'zip',
 ];
+
+const IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp';
+const DOC_ACCEPT =
+  '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,text/plain,application/zip,application/x-zip-compressed';
+const ALL_TASK_ACCEPT = `${IMAGE_ACCEPT},${DOC_ACCEPT}`;
 
 const FORMAT_OPTIONS: Array<{ value: TaskSubmissionFormat; label: string }> = [
   { value: 'text', label: 'ข้อความ' },
@@ -68,6 +80,8 @@ const FORMAT_OPTIONS: Array<{ value: TaskSubmissionFormat; label: string }> = [
   { value: 'word', label: 'Word' },
   { value: 'excel', label: 'Excel' },
   { value: 'powerpoint', label: 'PowerPoint' },
+  { value: 'txt', label: 'TXT' },
+  { value: 'zip', label: 'ZIP' },
   { value: 'link', label: 'ลิงก์ผลงาน' },
 ];
 
@@ -86,18 +100,35 @@ type StatusFilter =
   | 'issues';
 
 function validateTaskFile(file: File): string | null {
-  if (file.size > MAX_UPLOAD_BYTES) {
-    return `ไฟล์ "${file.name}" มีขนาดเกิน 5 MB (ขนาดปัจจุบัน ${(file.size / 1024 / 1024).toFixed(2)} MB)`;
+  if (file.size > TASK_MAX_UPLOAD_BYTES) {
+    return `ไฟล์ "${file.name}" มีขนาดเกิน 10 MB (ขนาดปัจจุบัน ${(file.size / 1024 / 1024).toFixed(2)} MB)`;
   }
   const ext = (file.name.split('.').pop() || '').toLowerCase();
   if (file.type && ALLOWED_TASK_MIME.includes(file.type)) return null;
   if (ext && ALLOWED_TASK_EXTS.includes(ext)) return null;
-  return `ไม่รองรับชนิดไฟล์ "${file.name}" (รองรับรูปภาพ, PDF, Word, Excel, PowerPoint, ZIP)`;
+  return `ไม่รองรับชนิดไฟล์ "${file.name}" (รองรับ JPG, PNG, WEBP, PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, ZIP)`;
 }
 
 function isSafeHttpUrl(url?: string): boolean {
   if (!url) return false;
   return /^https?:\/\//i.test(url.trim());
+}
+
+function detectLinkPlatform(url: string): { label: string; cls: string } {
+  const lower = url.toLowerCase();
+  if (lower.includes('drive.google.com')) {
+    return { label: 'Google Drive', cls: 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]' };
+  }
+  if (lower.includes('docs.google.com')) {
+    return { label: 'Google Docs', cls: 'bg-[#EEF2FF] text-[#4338CA] border-[#C7D2FE]' };
+  }
+  if (lower.includes('canva.com')) {
+    return { label: 'Canva', cls: 'bg-[#ECFEFF] text-[#0E7490] border-[#A5F3FC]' };
+  }
+  if (lower.includes('youtube.com') || lower.includes('youtu.be')) {
+    return { label: 'YouTube', cls: 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]' };
+  }
+  return { label: 'เว็บไซต์', cls: 'bg-[#FDF2F8] text-[#9D174D] border-[#FBCFE8]' };
 }
 
 function isOverdue(ta: TaskAssignment, task: TaskItem): boolean {
@@ -135,22 +166,6 @@ function formatFileSize(bytes?: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
-function getFileAcceptForFormats(formats: TaskSubmissionFormat[]): string {
-  const parts: string[] = [];
-  if (formats.includes('image')) parts.push('image/jpeg,image/png,image/webp');
-  if (formats.includes('pdf')) parts.push('application/pdf');
-  if (formats.includes('word')) {
-    parts.push('.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document');
-  }
-  if (formats.includes('excel')) {
-    parts.push('.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  }
-  if (formats.includes('powerpoint')) {
-    parts.push('.ppt,.pptx,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation');
-  }
-  return parts.join(',') || ALLOWED_TASK_MIME.join(',');
-}
-
 function getAssignmentStatusMeta(ta: TaskAssignment, task: TaskItem): {
   tone: 'green' | 'blue' | 'amber' | 'red' | 'gray';
   label: string;
@@ -186,16 +201,25 @@ function getStatusPlainLabel(ta: TaskAssignment, task: TaskItem): string {
 function FilePreviewList({
   files,
   onRemove,
+  onReplace,
+  onPreviewImage,
   accentClass = 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]',
 }: {
   files: File[];
   onRemove: (idx: number) => void;
+  onReplace?: (idx: number, file: File) => void;
+  onPreviewImage?: (url: string, title: string) => void;
   accentClass?: string;
 }) {
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceIndexRef = useRef<number | null>(null);
+
   const previews = useMemo(
     () =>
-      files.map((f) => ({
+      files.map((f, idx) => ({
+        idx,
         file: f,
+        isImg: isImageFile(f),
         url: isImageFile(f) ? URL.createObjectURL(f) : null,
       })),
     [files]
@@ -211,38 +235,456 @@ function FilePreviewList({
 
   if (files.length === 0) return null;
 
+  const images = previews.filter((p) => p.isImg && p.url);
+  const docs = previews.filter((p) => !p.isImg || !p.url);
+
+  const triggerReplace = (idx: number) => {
+    replaceIndexRef.current = idx;
+    if (replaceInputRef.current) {
+      replaceInputRef.current.value = '';
+      replaceInputRef.current.click();
+    }
+  };
+
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">
-      {previews.map((p, idx) => (
-        <div
-          key={`${p.file.name}-${p.file.size}-${idx}`}
-          className={`flex items-center gap-2.5 rounded-lg border p-2 text-[11px] ${accentClass}`}
+    <div className="space-y-2.5 mt-2">
+      {onReplace && (
+        <input
+          ref={replaceInputRef}
+          type="file"
+          accept={ALL_TASK_ACCEPT}
+          className="hidden"
+          onChange={(e) => {
+            const nextFile = e.target.files?.[0];
+            const idx = replaceIndexRef.current;
+            if (nextFile && idx !== null) {
+              onReplace(idx, nextFile);
+            }
+            replaceIndexRef.current = null;
+            e.target.value = '';
+          }}
+        />
+      )}
+
+      {images.length > 0 && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          {images.map((p) => (
+            <div
+              key={`${p.file.name}-${p.file.size}-${p.idx}`}
+              className="group relative rounded-lg border border-[#E6EAF2] bg-white overflow-hidden"
+            >
+              <button
+                type="button"
+                onClick={() => p.url && onPreviewImage?.(p.url, p.file.name)}
+                className="block w-full h-24 bg-[#F8FAFC] cursor-pointer overflow-hidden"
+                title="คลิกเพื่อดูรูปขนาดใหญ่"
+              >
+                <img
+                  src={p.url!}
+                  alt={p.file.name}
+                  className="w-full h-full object-cover"
+                />
+              </button>
+              <div className="p-1.5 flex items-center justify-between gap-1 bg-white border-t border-[#E6EAF2]">
+                <div className="min-w-0 flex-1">
+                  <div className="text-[10px] font-medium truncate text-[#172033]">{p.file.name}</div>
+                  <div className="text-[9px] text-[#64748B]">{formatFileSize(p.file.size)}</div>
+                </div>
+                <div className="flex items-center shrink-0">
+                  {onReplace && (
+                    <button
+                      type="button"
+                      onClick={() => triggerReplace(p.idx)}
+                      className="p-1 rounded hover:bg-[#EFF6FF] text-[#2563EB] cursor-pointer"
+                      title="เปลี่ยนไฟล์"
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onRemove(p.idx)}
+                    className="p-1 rounded hover:bg-[#FEF2F2] text-[#DC2626] cursor-pointer"
+                    title="ลบรูปนี้"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {docs.length > 0 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {docs.map((p) => (
+            <div
+              key={`${p.file.name}-${p.file.size}-${p.idx}`}
+              className={`flex items-center gap-2.5 rounded-lg border p-2 text-[11px] ${accentClass}`}
+            >
+              <div className="w-9 h-9 rounded bg-white flex items-center justify-center shrink-0 border border-[#E6EAF2]">
+                <FileText size={16} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-medium truncate text-[#172033]">{p.file.name}</div>
+                <div className="text-[10px] text-[#64748B]">{formatFileSize(p.file.size)}</div>
+              </div>
+              <div className="flex items-center shrink-0">
+                {onReplace && (
+                  <button
+                    type="button"
+                    onClick={() => triggerReplace(p.idx)}
+                    className="p-1 rounded hover:bg-white text-[#2563EB] cursor-pointer"
+                    title="เปลี่ยนไฟล์"
+                  >
+                    <RefreshCw size={13} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onRemove(p.idx)}
+                  className="p-1 rounded hover:bg-white text-[#DC2626] cursor-pointer"
+                  title="ลบไฟล์นี้"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MultiAttachmentComposer({
+  files,
+  onChangeFiles,
+  existingFiles = [],
+  onRemoveExisting,
+  links,
+  onChangeLinks,
+  linkDraft,
+  onChangeLinkDraft,
+  linkLabelDraft,
+  onChangeLinkLabelDraft,
+  onError,
+  onPreviewImage,
+  accent = 'blue',
+  maxFiles = TASK_MAX_FILES,
+  existingLabel = 'ไฟล์จากเวอร์ชันก่อนหน้า (คงไว้ในการส่งครั้งนี้)',
+}: {
+  files: File[];
+  onChangeFiles: React.Dispatch<React.SetStateAction<File[]>>;
+  existingFiles?: TaskAttachment[];
+  onRemoveExisting?: (idx: number) => void;
+  links: TaskLinkItem[];
+  onChangeLinks: React.Dispatch<React.SetStateAction<TaskLinkItem[]>>;
+  linkDraft: string;
+  onChangeLinkDraft: (val: string) => void;
+  linkLabelDraft: string;
+  onChangeLinkLabelDraft: (val: string) => void;
+  onError: (msg: string) => void;
+  onPreviewImage?: (url: string, title: string) => void;
+  accent?: 'blue' | 'pink';
+  maxFiles?: number;
+  existingLabel?: string;
+}) {
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const docInputRef = useRef<HTMLInputElement | null>(null);
+  const linkInputRef = useRef<HTMLInputElement | null>(null);
+  const [linkOpen, setLinkOpen] = useState(links.length > 0);
+  const [dragging, setDragging] = useState(false);
+
+  const totalCount = existingFiles.length + files.length;
+
+  useEffect(() => {
+    if (links.length > 0) setLinkOpen(true);
+  }, [links.length]);
+
+  const appendFiles = (incoming: File[]) => {
+    if (incoming.length === 0) return;
+    let remaining = Math.max(0, maxFiles - (existingFiles.length + files.length));
+    if (remaining <= 0) {
+      onError(`แนบไฟล์ได้สูงสุด ${maxFiles} ไฟล์ต่อครั้ง`);
+      return;
+    }
+    const accepted: File[] = [];
+    for (const f of incoming) {
+      const err = validateTaskFile(f);
+      if (err) {
+        onError(err);
+        continue;
+      }
+      if (remaining <= 0) {
+        onError(`แนบไฟล์ได้สูงสุด ${maxFiles} ไฟล์ต่อครั้ง (บางไฟล์ไม่ถูกเพิ่ม)`);
+        break;
+      }
+      accepted.push(f);
+      remaining -= 1;
+    }
+    if (accepted.length > 0) {
+      onChangeFiles((prev) => [...prev, ...accepted]);
+    }
+  };
+
+  const handleReplaceFile = (idx: number, nextFile: File) => {
+    const err = validateTaskFile(nextFile);
+    if (err) {
+      onError(err);
+      return;
+    }
+    onChangeFiles((prev) => prev.map((f, i) => (i === idx ? nextFile : f)));
+  };
+
+  const handleAddLink = () => {
+    const trimmed = linkDraft.trim();
+    if (!trimmed) {
+      onError('กรุณาวางลิงก์ที่ต้องการแนบ');
+      return;
+    }
+    if (!isSafeHttpUrl(trimmed)) {
+      onError('ลิงก์ต้องขึ้นต้นด้วย https:// หรือ http:// เท่านั้น');
+      return;
+    }
+    if (links.some((l) => l.url.trim().toLowerCase() === trimmed.toLowerCase())) {
+      onError('ลิงก์นี้ถูกเพิ่มไว้แล้ว');
+      return;
+    }
+    if (links.length >= 20) {
+      onError('แนบลิงก์ได้สูงสุด 20 ลิงก์ต่อครั้ง');
+      return;
+    }
+    onChangeLinks((prev) => [
+      ...prev,
+      { url: trimmed, label: linkLabelDraft.trim() || undefined },
+    ]);
+    onChangeLinkDraft('');
+    onChangeLinkLabelDraft('');
+  };
+
+  const accentPreviewCls =
+    accent === 'pink'
+      ? 'bg-[#FDF2F8] border-[#FBCFE8] text-[#9D174D]'
+      : 'bg-[#EFF6FF] border-[#BFDBFE] text-[#1D4ED8]';
+
+  return (
+    <div className="space-y-3">
+      {/* Hidden dedicated inputs */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        multiple
+        accept={IMAGE_ACCEPT}
+        className="hidden"
+        onChange={(e) => {
+          appendFiles(Array.from(e.target.files ?? []));
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={docInputRef}
+        type="file"
+        multiple
+        accept={DOC_ACCEPT}
+        className="hidden"
+        onChange={(e) => {
+          appendFiles(Array.from(e.target.files ?? []));
+          e.target.value = '';
+        }}
+      />
+
+      {/* 3 Distinct Icon + Color Action Buttons */}
+      <div className="grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          onClick={() => imageInputRef.current?.click()}
+          className="flex flex-col sm:flex-row items-center justify-center gap-1.5 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] px-2.5 py-2.5 text-[#1D4ED8] font-semibold transition cursor-pointer"
         >
-          {p.url ? (
-            <img
-              src={p.url}
-              alt={p.file.name}
-              className="w-10 h-10 rounded object-cover border border-white shrink-0 bg-white"
+          <ImagePlus size={16} className="shrink-0" />
+          <span className="text-[11px] sm:text-xs">แนบรูปภาพ</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => docInputRef.current?.click()}
+          className="flex flex-col sm:flex-row items-center justify-center gap-1.5 rounded-xl border border-[#C7D2FE] bg-[#EEF2FF] hover:bg-[#E0E7FF] px-2.5 py-2.5 text-[#4338CA] font-semibold transition cursor-pointer"
+        >
+          <FileUp size={16} className="shrink-0" />
+          <span className="text-[11px] sm:text-xs">แนบไฟล์</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setLinkOpen(true);
+            setTimeout(() => linkInputRef.current?.focus(), 60);
+          }}
+          className="flex flex-col sm:flex-row items-center justify-center gap-1.5 rounded-xl border border-[#FBCFE8] bg-[#FDF2F8] hover:bg-[#FCE7F3] px-2.5 py-2.5 text-[#BE185D] font-semibold transition cursor-pointer"
+        >
+          <Link2 size={16} className="shrink-0" />
+          <span className="text-[11px] sm:text-xs">เพิ่มลิงก์</span>
+        </button>
+      </div>
+
+      {/* Drag-and-drop Zone */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!dragging) setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          appendFiles(Array.from(e.dataTransfer.files ?? []));
+        }}
+        className={`rounded-xl border-2 border-dashed px-3 py-3 text-center transition ${
+          dragging
+            ? 'border-[#2563EB] bg-[#EFF6FF] text-[#1D4ED8]'
+            : 'border-[#CBD5E1] bg-[#F8FAFC] text-[#64748B]'
+        }`}
+      >
+        <div className="text-[11px] font-medium">
+          ลากและวางรูปภาพหรือไฟล์เอกสารมาที่กล่องนี้ได้ทันที
+        </div>
+        <div className="text-[10px] mt-0.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5">
+          <span className="font-semibold text-[#1E40AF] tabular-nums">
+            {totalCount}/{maxFiles} ไฟล์
+          </span>
+          <span>·</span>
+          <span>สูงสุด 10 MB/ไฟล์</span>
+          <span>·</span>
+          <span>JPG, PNG, WEBP, PDF, DOC/X, XLS/X, PPT/X, TXT, ZIP</span>
+        </div>
+      </div>
+
+      {/* Existing Files (Pre-review edit / resubmit) */}
+      {existingFiles.length > 0 && onRemoveExisting && (
+        <div>
+          <div className="font-medium text-[#172033] mb-1 text-[11px]">{existingLabel}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {existingFiles.map((att, idx) => (
+              <span
+                key={`${att.path || att.name}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1 text-[11px] text-[#334155]"
+              >
+                <Paperclip size={11} className="text-[#2563EB]" />
+                <span className="max-w-[160px] truncate">{att.name}</span>
+                {att.size ? (
+                  <span className="text-[10px] text-[#64748B]">{formatFileSize(att.size)}</span>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => onRemoveExisting(idx)}
+                  className="text-[#DC2626] hover:text-[#B91C1C] cursor-pointer"
+                  title="นำออกจากการส่งครั้งนี้"
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Selected New Files Preview */}
+      <FilePreviewList
+        files={files}
+        onRemove={(idx) => onChangeFiles((prev) => prev.filter((_, i) => i !== idx))}
+        onReplace={handleReplaceFile}
+        onPreviewImage={onPreviewImage}
+        accentClass={accentPreviewCls}
+      />
+
+      {/* Multi-Link Composer */}
+      {linkOpen && (
+        <div className="rounded-xl border border-[#FBCFE8] bg-[#FDF2F8]/60 p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#9D174D]">
+              <Link2 size={13} /> ลิงก์แนบ (Google Drive, Google Docs, Canva, YouTube, เว็บไซต์)
+            </span>
+            <span className="text-[10px] text-[#9D174D] tabular-nums">{links.length}/20 ลิงก์</span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+            <input
+              ref={linkInputRef}
+              type="url"
+              placeholder="https://drive.google.com/... หรือลิงก์เว็บไซต์"
+              value={linkDraft}
+              onChange={(e) => onChangeLinkDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddLink();
+                }
+              }}
+              className="sm:col-span-6 px-3 py-2 text-xs rounded-lg border border-[#F9A8D4] bg-white"
             />
-          ) : (
-            <div className="w-10 h-10 rounded bg-white flex items-center justify-center shrink-0 border border-[#E6EAF2]">
-              <FileText size={16} />
+            <input
+              type="text"
+              placeholder="ชื่อคำอธิบาย (ไม่บังคับ)"
+              value={linkLabelDraft}
+              onChange={(e) => onChangeLinkLabelDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddLink();
+                }
+              }}
+              className="sm:col-span-4 px-3 py-2 text-xs rounded-lg border border-[#F9A8D4] bg-white"
+            />
+            <button
+              type="button"
+              onClick={handleAddLink}
+              className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-[#DB2777] hover:bg-[#BE185D] text-white text-xs font-semibold cursor-pointer"
+            >
+              <Plus size={13} /> เพิ่ม
+            </button>
+          </div>
+
+          {links.length > 0 && (
+            <div className="space-y-1.5">
+              {links.map((item, idx) => {
+                const platform = detectLinkPlatform(item.url);
+                return (
+                  <div
+                    key={`${item.url}-${idx}`}
+                    className="flex items-center gap-2 rounded-lg border border-[#E6EAF2] bg-white px-2.5 py-2 text-[11px]"
+                  >
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${platform.cls}`}
+                    >
+                      <Globe size={10} /> {platform.label}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      {item.label && (
+                        <div className="font-semibold text-[#172033] truncate">{item.label}</div>
+                      )}
+                      <a
+                        href={isSafeHttpUrl(item.url) ? item.url : '#'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#2563EB] hover:underline truncate block"
+                      >
+                        {item.url}
+                      </a>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onChangeLinks((prev) => prev.filter((_, i) => i !== idx))}
+                      className="p-1 rounded hover:bg-[#FEF2F2] text-[#DC2626] cursor-pointer shrink-0"
+                      title="ลบลิงก์นี้"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
-          <div className="min-w-0 flex-1">
-            <div className="font-medium truncate text-[#172033]">{p.file.name}</div>
-            <div className="text-[10px] text-[#64748B]">{formatFileSize(p.file.size)}</div>
-          </div>
-          <button
-            type="button"
-            onClick={() => onRemove(idx)}
-            className="p-1 rounded hover:bg-white text-[#DC2626] cursor-pointer shrink-0"
-            title="ลบไฟล์นี้"
-          >
-            <X size={14} />
-          </button>
         </div>
-      ))}
+      )}
     </div>
   );
 }
@@ -338,6 +780,8 @@ export function TasksPage() {
     'word',
     'excel',
     'powerpoint',
+    'txt',
+    'zip',
     'link',
   ]);
   const [allowResubmission, setAllowResubmission] = useState(true);
@@ -347,10 +791,11 @@ export function TasksPage() {
 
   // Submit form state
   const [subNote, setSubNote] = useState('');
-  const [subUrl, setSubUrl] = useState('');
+  const [subLinks, setSubLinks] = useState<TaskLinkItem[]>([]);
+  const [subLinkDraft, setSubLinkDraft] = useState('');
+  const [subLinkLabelDraft, setSubLinkLabelDraft] = useState('');
   const [subFiles, setSubFiles] = useState<File[]>([]);
   const [subExistingFiles, setSubExistingFiles] = useState<TaskAttachment[]>([]);
-  const subFileRef = useRef<HTMLInputElement | null>(null);
 
   // Extension form state
   const [extDate, setExtDate] = useState(new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 16));
@@ -361,7 +806,9 @@ export function TasksPage() {
   const [score, setScore] = useState(0);
   const [feedback, setFeedback] = useState('');
   const [feedbackFiles, setFeedbackFiles] = useState<File[]>([]);
-  const feedbackFileRef = useRef<HTMLInputElement | null>(null);
+  const [feedbackLinks, setFeedbackLinks] = useState<TaskLinkItem[]>([]);
+  const [feedbackLinkDraft, setFeedbackLinkDraft] = useState('');
+  const [feedbackLinkLabelDraft, setFeedbackLinkLabelDraft] = useState('');
 
   const isStudent = currentUser?.role === 'student';
   const isMentor = currentUser?.role === 'mentor';
@@ -670,7 +1117,7 @@ export function TasksPage() {
     setGroupName('');
     setDueAt(new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 16));
     setMaxScore(20);
-    setAllowedFormats(['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'link']);
+    setAllowedFormats(['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'txt', 'zip', 'link']);
     setAllowResubmission(true);
     setSelectedStudents([]);
     setCreateFiles([]);
@@ -689,30 +1136,48 @@ export function TasksPage() {
     setSubmitTarget({ ta, task, isPreReviewEdit });
     if (isPreReviewEdit && latestVer) {
       setSubNote(latestVer.note || '');
-      setSubUrl(latestVer.submissionUrl || '');
+      const initialLinks =
+        latestVer.submissionLinks && latestVer.submissionLinks.length > 0
+          ? latestVer.submissionLinks
+          : latestVer.submissionUrl
+          ? [{ url: latestVer.submissionUrl }]
+          : [];
+      setSubLinks(initialLinks);
       setSubExistingFiles(latestVer.files ?? []);
     } else {
       setSubNote('');
-      setSubUrl('');
+      setSubLinks([]);
       setSubExistingFiles([]);
     }
+    setSubLinkDraft('');
+    setSubLinkLabelDraft('');
     setSubFiles([]);
     setUploadProgress({ percent: 0, label: '' });
-    if (subFileRef.current) subFileRef.current.value = '';
   };
 
   const handlePickFiles = (
     e: React.ChangeEvent<HTMLInputElement>,
-    setter: React.Dispatch<React.SetStateAction<File[]>>
+    setter: React.Dispatch<React.SetStateAction<File[]>>,
+    currentCount = 0
   ) => {
     const picked = Array.from(e.target.files ?? []);
+    let remaining = Math.max(0, TASK_MAX_FILES - currentCount);
+    if (remaining <= 0) {
+      toast('error', `แนบไฟล์ได้สูงสุด ${TASK_MAX_FILES} ไฟล์ต่อครั้ง`);
+      e.target.value = '';
+      return;
+    }
     const valid: File[] = [];
     for (const f of picked) {
       const err = validateTaskFile(f);
       if (err) {
         toast('error', err);
+      } else if (remaining <= 0) {
+        toast('error', `แนบไฟล์ได้สูงสุด ${TASK_MAX_FILES} ไฟล์ต่อครั้ง`);
+        break;
       } else {
         valid.push(f);
+        remaining -= 1;
       }
     }
     if (valid.length > 0) setter((prev) => [...prev, ...valid]);
@@ -758,20 +1223,45 @@ export function TasksPage() {
   const handleSubmitWork = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!submitTarget) return;
-    if (!subNote.trim() && subFiles.length === 0 && subExistingFiles.length === 0 && !subUrl.trim()) {
-      toast('error', 'กรุณากรอกข้อความ แนบไฟล์ หรือใส่ลิงก์ผลงานอย่างน้อย 1 รายการ');
+
+    // Auto-include link still typed in the draft box
+    let finalLinks = [...subLinks];
+    const draftTrim = subLinkDraft.trim();
+    if (draftTrim) {
+      if (!isSafeHttpUrl(draftTrim)) {
+        toast('error', 'ลิงก์ผลงานต้องขึ้นต้นด้วย https:// หรือ http:// เท่านั้น');
+        return;
+      }
+      if (!finalLinks.some((l) => l.url.trim().toLowerCase() === draftTrim.toLowerCase())) {
+        finalLinks.push({ url: draftTrim, label: subLinkLabelDraft.trim() || undefined });
+      }
+    }
+
+    if (
+      !subNote.trim() &&
+      subFiles.length === 0 &&
+      subExistingFiles.length === 0 &&
+      finalLinks.length === 0
+    ) {
+      toast('error', 'กรุณากรอกข้อความ แนบรูปภาพ แนบไฟล์ หรือเพิ่มลิงก์ผลงานอย่างน้อย 1 รายการ');
       return;
     }
-    if (subUrl.trim() && !isSafeHttpUrl(subUrl)) {
-      toast('error', 'ลิงก์ผลงานต้องขึ้นต้นด้วย https:// หรือ http:// เท่านั้น');
+    if (subExistingFiles.length + subFiles.length > TASK_MAX_FILES) {
+      toast('error', `แนบไฟล์ได้สูงสุด ${TASK_MAX_FILES} ไฟล์ต่อครั้ง`);
       return;
     }
+    if (finalLinks.some((l) => !isSafeHttpUrl(l.url))) {
+      toast('error', 'ลิงก์ผลงานทุกลิงก์ต้องขึ้นต้นด้วย https:// หรือ http:// เท่านั้น');
+      return;
+    }
+
     setBusy(true);
     setUploadProgress({ percent: 0, label: subFiles.length > 0 ? 'กำลังเตรียมอัปโหลดไฟล์...' : 'กำลังส่งงาน...' });
     try {
       const res = await submitTaskVersion(submitTarget.ta.id, {
         note: subNote,
-        submissionUrl: subUrl,
+        submissionUrl: finalLinks[0]?.url || '',
+        submissionLinks: finalLinks,
         files: subFiles,
         existingFiles: subExistingFiles,
         onProgress: (percent, label) => setUploadProgress({ percent, label }),
@@ -779,7 +1269,9 @@ export function TasksPage() {
       if (res.ok) {
         setSubmitTarget(null);
         setSubNote('');
-        setSubUrl('');
+        setSubLinks([]);
+        setSubLinkDraft('');
+        setSubLinkLabelDraft('');
         setSubFiles([]);
         setSubExistingFiles([]);
         setUploadProgress({ percent: 0, label: '' });
@@ -818,6 +1310,22 @@ export function TasksPage() {
       toast('error', `คะแนนต้องอยู่ระหว่าง 0 ถึง ${reviewTarget.task.maxScore}`);
       return;
     }
+
+    let finalFeedbackLinks = [...feedbackLinks];
+    const draftTrim = feedbackLinkDraft.trim();
+    if (draftTrim) {
+      if (!isSafeHttpUrl(draftTrim)) {
+        toast('error', 'ลิงก์ตอบกลับต้องขึ้นต้นด้วย https:// หรือ http:// เท่านั้น');
+        return;
+      }
+      if (!finalFeedbackLinks.some((l) => l.url.trim().toLowerCase() === draftTrim.toLowerCase())) {
+        finalFeedbackLinks.push({
+          url: draftTrim,
+          label: feedbackLinkLabelDraft.trim() || undefined,
+        });
+      }
+    }
+
     setBusy(true);
     setUploadProgress({ percent: 0, label: feedbackFiles.length > 0 ? 'กำลังอัปโหลดไฟล์ตอบกลับ...' : 'กำลังบันทึก...' });
     try {
@@ -827,12 +1335,16 @@ export function TasksPage() {
         score,
         feedback,
         feedbackFiles,
-        (percent, label) => setUploadProgress({ percent, label })
+        (percent, label) => setUploadProgress({ percent, label }),
+        finalFeedbackLinks
       );
       if (res.ok) {
         setReviewTarget(null);
         setFeedback('');
         setFeedbackFiles([]);
+        setFeedbackLinks([]);
+        setFeedbackLinkDraft('');
+        setFeedbackLinkLabelDraft('');
         setUploadProgress({ percent: 0, label: '' });
       }
     } finally {
@@ -928,13 +1440,16 @@ export function TasksPage() {
       >
         <Paperclip size={13} className="text-[#2563EB] shrink-0" />
         <span className="max-w-[180px] truncate text-[#172033]">{att.name}</span>
+        {att.size ? (
+          <span className="text-[10px] text-[#64748B] shrink-0">{formatFileSize(att.size)}</span>
+        ) : null}
         {url ? (
           <>
             {isImg && (
               <button
                 type="button"
                 onClick={() => setLightbox({ url, title: att.name })}
-                className="text-[#DB2777] font-semibold hover:underline cursor-pointer"
+                className="text-[#DB2777] font-semibold hover:underline cursor-pointer shrink-0"
               >
                 ดูรูป
               </button>
@@ -942,10 +1457,10 @@ export function TasksPage() {
             <a
               href={url}
               target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-0.5 text-[#2563EB] font-semibold hover:underline"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-0.5 text-[#2563EB] font-semibold hover:underline shrink-0"
             >
-              <Download size={12} /> เปิด
+              <Download size={12} /> ดาวน์โหลด
             </a>
           </>
         ) : (
@@ -953,12 +1468,115 @@ export function TasksPage() {
             <button
               type="button"
               onClick={() => ensureSignedUrl(bucket, att.path)}
-              className="text-[#2563EB] hover:underline cursor-pointer"
+              className="text-[#2563EB] hover:underline cursor-pointer shrink-0"
             >
               โหลดลิงก์
             </button>
           )
         )}
+      </div>
+    );
+  };
+
+  const renderAttachmentGallery = (
+    items: TaskAttachment[],
+    bucket: 'task-attachments' | 'task-submissions'
+  ) => {
+    if (items.length === 0) return null;
+    const images = items.filter(isImageAttachment);
+    const docs = items.filter((a) => !isImageAttachment(a));
+    return (
+      <div className="space-y-2">
+        {images.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {images.map((att) => {
+              const key = att.path ? `${bucket}:${att.path}` : '';
+              const url = key ? signedUrls[key] : '';
+              return (
+                <div
+                  key={`${att.path || att.name}`}
+                  className="rounded-lg border border-[#E6EAF2] bg-white overflow-hidden"
+                >
+                  {url ? (
+                    <button
+                      type="button"
+                      onClick={() => setLightbox({ url, title: att.name })}
+                      className="block w-full h-28 bg-[#F8FAFC] cursor-pointer overflow-hidden"
+                      title="คลิกเพื่อดูรูปขนาดใหญ่"
+                    >
+                      <img src={url} alt={att.name} className="w-full h-full object-cover" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => att.path && ensureSignedUrl(bucket, att.path)}
+                      className="w-full h-28 bg-[#F8FAFC] flex flex-col items-center justify-center gap-1 text-[11px] text-[#2563EB] cursor-pointer"
+                    >
+                      <Loader2 size={16} className="animate-spin" />
+                      <span>โหลดรูปภาพ...</span>
+                    </button>
+                  )}
+                  <div className="px-2 py-1.5 flex items-center justify-between gap-1 border-t border-[#E6EAF2]">
+                    <span className="text-[10px] text-[#334155] truncate">{att.name}</span>
+                    {url && (
+                      <a
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#2563EB] shrink-0 hover:underline"
+                        title="เปิด/ดาวน์โหลด"
+                      >
+                        <Download size={12} />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {docs.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {docs.map((f) => renderAttachmentChip(f, bucket))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderLinksList = (links: TaskLinkItem[], fallbackUrl?: string) => {
+    const normalized =
+      links && links.length > 0
+        ? links
+        : fallbackUrl
+        ? [{ url: fallbackUrl }]
+        : [];
+    const safe = normalized.filter((l) => isSafeHttpUrl(l.url));
+    if (safe.length === 0) return null;
+    return (
+      <div className="space-y-1.5">
+        {safe.map((l, idx) => {
+          const platform = detectLinkPlatform(l.url);
+          return (
+            <a
+              key={`${l.url}-${idx}`}
+              href={l.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-2 rounded-lg border border-[#E6EAF2] bg-white hover:border-[#BFDBFE] px-2.5 py-2 text-xs transition"
+            >
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${platform.cls}`}
+              >
+                <Globe size={10} /> {platform.label}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[#2563EB] font-medium">
+                {l.label || l.url}
+              </span>
+              <ExternalLink size={12} className="text-[#64748B] shrink-0" />
+            </a>
+          );
+        })}
       </div>
     );
   };
@@ -1640,9 +2258,7 @@ export function TasksPage() {
               {task.attachments.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="font-semibold text-[#172033]">ไฟล์ประกอบจากผู้มอบหมาย</div>
-                  <div className="flex flex-wrap gap-2">
-                    {task.attachments.map((att) => renderAttachmentChip(att, 'task-attachments'))}
-                  </div>
+                  {renderAttachmentGallery(task.attachments, 'task-attachments')}
                 </div>
               )}
 
@@ -1674,33 +2290,19 @@ export function TasksPage() {
                         )}
                       </div>
                       {v.note && <p className="text-[#334155] whitespace-pre-wrap">{v.note}</p>}
-                      {v.submissionUrl && isSafeHttpUrl(v.submissionUrl) && (
-                        <a
-                          href={v.submissionUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[#2563EB] font-medium hover:underline break-all"
-                        >
-                          <Link2 size={12} /> {v.submissionUrl} <ExternalLink size={11} />
-                        </a>
-                      )}
-                      {v.files.length > 0 && (
-                        <div className="flex flex-wrap gap-2">
-                          {v.files.map((f) => renderAttachmentChip(f, 'task-submissions'))}
-                        </div>
-                      )}
-                      {(v.feedback || v.feedbackAttachments.length > 0) && (
-                        <div className="rounded-lg bg-[#FDF2F8] border border-[#FBCFE8] p-2.5 space-y-1.5">
+                      {renderLinksList(v.submissionLinks, v.submissionUrl)}
+                      {renderAttachmentGallery(v.files, 'task-submissions')}
+                      {(v.feedback ||
+                        v.feedbackAttachments.length > 0 ||
+                        (v.feedbackLinks && v.feedbackLinks.length > 0)) && (
+                        <div className="rounded-lg bg-[#FDF2F8] border border-[#FBCFE8] p-2.5 space-y-2">
                           <div className="text-[11px] font-semibold text-[#9D174D]">
                             ข้อเสนอแนะจากผู้ตรวจ
                             {v.reviewedAt ? ` · ${formatThaiDate(v.reviewedAt)} ${formatThaiTime(v.reviewedAt)} น.` : ''}
                           </div>
                           {v.feedback && <p className="text-[#831843] whitespace-pre-wrap">{v.feedback}</p>}
-                          {v.feedbackAttachments.length > 0 && (
-                            <div className="flex flex-wrap gap-2">
-                              {v.feedbackAttachments.map((f) => renderAttachmentChip(f, 'task-submissions'))}
-                            </div>
-                          )}
+                          {renderLinksList(v.feedbackLinks)}
+                          {renderAttachmentGallery(v.feedbackAttachments, 'task-submissions')}
                         </div>
                       )}
                     </div>
@@ -1780,6 +2382,9 @@ export function TasksPage() {
                       setScore(latestVer.score ?? task.maxScore);
                       setFeedback(latestVer.feedback ?? '');
                       setFeedbackFiles([]);
+                      setFeedbackLinks(latestVer.feedbackLinks ?? []);
+                      setFeedbackLinkDraft('');
+                      setFeedbackLinkLabelDraft('');
                       setUploadProgress({ percent: 0, label: '' });
                     }}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DB2777] text-white font-semibold cursor-pointer"
@@ -1915,19 +2520,25 @@ export function TasksPage() {
 
           <div>
             <label className="block font-medium text-[#172033] mb-1">
-              แนบไฟล์ตัวอย่าง/เอกสารประกอบ (รูปภาพ/PDF/Word/Excel/PowerPoint สูงสุด 5 MB ต่อไฟล์)
+              แนบไฟล์ตัวอย่าง/เอกสารประกอบ (สูงสุด 10 MB/ไฟล์ · สูงสุด 10 ไฟล์ · รองรับ JPG, PNG, WEBP, PDF, DOC/X, XLS/X, PPT/X, TXT, ZIP)
             </label>
             <input
               ref={createFileRef}
               type="file"
               multiple
-              accept={ALLOWED_TASK_MIME.join(',')}
-              onChange={(e) => handlePickFiles(e, setCreateFiles)}
+              accept={ALL_TASK_ACCEPT}
+              onChange={(e) => handlePickFiles(e, setCreateFiles, createFiles.length)}
               className="text-xs text-[#5B677D]"
             />
             <FilePreviewList
               files={createFiles}
               onRemove={(idx) => setCreateFiles((prev) => prev.filter((_, i) => i !== idx))}
+              onReplace={(idx, nextFile) => {
+                const err = validateTaskFile(nextFile);
+                if (err) toast('error', err);
+                else setCreateFiles((prev) => prev.map((f, i) => (i === idx ? nextFile : f)));
+              }}
+              onPreviewImage={(url, name) => setLightbox({ url, title: name })}
             />
           </div>
 
@@ -2007,80 +2618,37 @@ export function TasksPage() {
         {submitTarget && (
           <form onSubmit={handleSubmitWork} className="space-y-4 text-xs">
             <div className="rounded-lg bg-[#EFF6FF] border border-[#BFDBFE] px-3 py-2 text-[#1E40AF] text-[11px]">
-              ต้องระบุข้อความ แนบไฟล์ หรือแนบลิงก์อย่างน้อย 1 รายการ (สามารถส่งเฉพาะข้อความ หรือเฉพาะไฟล์ได้) ระบบจะเก็บประวัติการส่งงานทุกเวอร์ชันโดยไม่ลบหลักฐานเดิม
+              ส่งได้ทั้งรูปภาพ ไฟล์เอกสาร ลิงก์ และข้อความ — เลือกอย่างเดียวหรือแนบรวมกันได้ (อย่างน้อย 1 รายการ) ระบบเก็บประวัติการส่งงานทุกเวอร์ชันโดยไม่ลบหลักฐานเดิม
             </div>
 
             <div>
-              <label className="block font-medium text-[#172033] mb-1">ข้อความตอบกลับ / สรุปผลงาน</label>
+              <label className="block font-medium text-[#172033] mb-1">ข้อความคำตอบ / รายละเอียดผลงาน (ไม่บังคับหากแนบไฟล์หรือลิงก์)</label>
               <textarea
                 rows={3}
-                placeholder="พิมพ์สรุปผลงานหรือหมายเหตุถึงผู้ตรวจ..."
+                placeholder="พิมพ์คำตอบ สรุปผลงาน หรือหมายเหตุถึงผู้ตรวจ..."
                 value={subNote}
                 onChange={(e) => setSubNote(e.target.value)}
                 className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
               />
             </div>
 
-            {submitTarget.task.allowedFormats.includes('link') && (
-              <div>
-                <label className="block font-medium text-[#172033] mb-1">
-                  ลิงก์ผลงาน (Google Drive หรือเว็บไซต์ https://...)
-                </label>
-                <input
-                  type="url"
-                  placeholder="https://drive.google.com/..."
-                  value={subUrl}
-                  onChange={(e) => setSubUrl(e.target.value)}
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#E6EAF2]"
-                />
-              </div>
-            )}
-
-            {subExistingFiles.length > 0 && (
-              <div>
-                <div className="font-medium text-[#172033] mb-1">ไฟล์จากเวอร์ชันก่อนหน้า (คงไว้ในการส่งครั้งนี้)</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {subExistingFiles.map((att, idx) => (
-                    <span
-                      key={`${att.path || att.name}-${idx}`}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] px-2.5 py-1 text-[11px] text-[#334155]"
-                    >
-                      <Paperclip size={11} /> {att.name}
-                      <button
-                        type="button"
-                        onClick={() => setSubExistingFiles((prev) => prev.filter((_, i) => i !== idx))}
-                        className="text-[#DC2626] cursor-pointer"
-                        title="นำออกจากการส่งเวอร์ชันใหม่ (หลักฐานเวอร์ชันเดิมยังคงอยู่ในประวัติ)"
-                      >
-                        <X size={12} />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {submitTarget.task.allowedFormats.some((f) =>
-              ['image', 'pdf', 'word', 'excel', 'powerpoint'].includes(f)
-            ) && (
-              <div>
-                <label className="block font-medium text-[#172033] mb-1">
-                  แนบไฟล์ผลงาน (รูปภาพหลายรูป, PDF, Word, Excel, PowerPoint · สูงสุด 5 MB ต่อไฟล์)
-                </label>
-                <input
-                  ref={subFileRef}
-                  type="file"
-                  multiple
-                  accept={getFileAcceptForFormats(submitTarget.task.allowedFormats)}
-                  onChange={(e) => handlePickFiles(e, setSubFiles)}
-                  className="text-xs text-[#5B677D]"
-                />
-                <FilePreviewList
-                  files={subFiles}
-                  onRemove={(idx) => setSubFiles((prev) => prev.filter((_, i) => i !== idx))}
-                />
-              </div>
-            )}
+            <MultiAttachmentComposer
+              files={subFiles}
+              onChangeFiles={setSubFiles}
+              existingFiles={subExistingFiles}
+              onRemoveExisting={(idx) =>
+                setSubExistingFiles((prev) => prev.filter((_, i) => i !== idx))
+              }
+              links={subLinks}
+              onChangeLinks={setSubLinks}
+              linkDraft={subLinkDraft}
+              onChangeLinkDraft={setSubLinkDraft}
+              linkLabelDraft={subLinkLabelDraft}
+              onChangeLinkLabelDraft={setSubLinkLabelDraft}
+              onError={(msg) => toast('error', msg)}
+              onPreviewImage={(url, name) => setLightbox({ url, title: name })}
+              accent="blue"
+            />
 
             {busy && <UploadProgressBar percent={uploadProgress.percent} label={uploadProgress.label} />}
 
@@ -2138,6 +2706,7 @@ export function TasksPage() {
         open={Boolean(reviewTarget) && (isMentor || isTeacher)}
         title={reviewTarget ? `ตรวจงาน: ${reviewTarget.task.title}` : 'ตรวจงาน'}
         onClose={() => setReviewTarget(null)}
+        maxWidth="max-w-2xl"
       >
         {reviewTarget && (
           <div className="space-y-4 text-xs">
@@ -2168,21 +2737,21 @@ export function TasksPage() {
               />
             </div>
             <div>
-              <label className="block font-medium text-[#172033] mb-1">
-                แนบรูปภาพหรือเอกสารตอบกลับ (ไม่บังคับ)
+              <label className="block font-medium text-[#172033] mb-1.5">
+                แนบรูปภาพ เอกสาร หรือลิงก์ตอบกลับ (ไม่บังคับ)
               </label>
-              <input
-                ref={feedbackFileRef}
-                type="file"
-                multiple
-                accept={ALLOWED_TASK_MIME.join(',')}
-                onChange={(e) => handlePickFiles(e, setFeedbackFiles)}
-                className="text-xs text-[#5B677D]"
-              />
-              <FilePreviewList
+              <MultiAttachmentComposer
                 files={feedbackFiles}
-                onRemove={(idx) => setFeedbackFiles((prev) => prev.filter((_, i) => i !== idx))}
-                accentClass="bg-[#FDF2F8] border-[#FBCFE8] text-[#9D174D]"
+                onChangeFiles={setFeedbackFiles}
+                links={feedbackLinks}
+                onChangeLinks={setFeedbackLinks}
+                linkDraft={feedbackLinkDraft}
+                onChangeLinkDraft={setFeedbackLinkDraft}
+                linkLabelDraft={feedbackLinkLabelDraft}
+                onChangeLinkLabelDraft={setFeedbackLinkLabelDraft}
+                onError={(msg) => toast('error', msg)}
+                onPreviewImage={(url, name) => setLightbox({ url, title: name })}
+                accent="pink"
               />
             </div>
 

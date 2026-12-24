@@ -45,6 +45,7 @@ import type {
   TaskAttachment,
   TaskExtensionRequest,
   TaskItem,
+  TaskLinkItem,
   TaskSubmissionFormat,
   TaskSubmissionVersion,
   TeacherMatch,
@@ -56,7 +57,13 @@ import type {
   WorkMode,
 } from '../types';
 import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
-import { STORAGE_BUCKETS, isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  STORAGE_BUCKETS,
+  TASK_MAX_FILES,
+  TASK_MAX_UPLOAD_BYTES,
+  isSupabaseConfigured,
+  supabase,
+} from '../lib/supabase';
 import { computeAttendanceBreakdownLocal } from '../lib/attendance';
 import { isValidUuid, nullableText, nullableUuid, requireUuid } from '../lib/uuid';
 import { uploadTicketEvidenceImages } from '../lib/tickets';
@@ -335,6 +342,7 @@ interface AppContextValue {
     payload: {
       note: string;
       submissionUrl?: string;
+      submissionLinks?: TaskLinkItem[];
       files?: File[];
       existingFiles?: TaskAttachment[];
       onProgress?: (percent: number, label: string) => void;
@@ -351,7 +359,8 @@ interface AppContextValue {
     score: number,
     feedback: string,
     feedbackFiles?: File[],
-    onProgress?: (percent: number, label: string) => void
+    onProgress?: (percent: number, label: string) => void,
+    feedbackLinks?: TaskLinkItem[]
   ) => Promise<{ ok: boolean; error?: string }>;
   reviewTaskExtension: (
     assignmentId: string,
@@ -1225,6 +1234,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         assignedIdsByTask.set(tid, arr);
       });
 
+      const normalizeTaskLinks = (raw: unknown, fallbackUrl?: unknown): TaskLinkItem[] => {
+        const result: TaskLinkItem[] = [];
+        if (Array.isArray(raw)) {
+          raw.forEach((item) => {
+            if (typeof item === 'string' && /^https?:\/\//i.test(item.trim())) {
+              result.push({ url: item.trim(), label: item.trim() });
+            } else if (item && typeof item === 'object') {
+              const obj = item as Record<string, unknown>;
+              const url = String(obj.url ?? '').trim();
+              if (/^https?:\/\//i.test(url)) {
+                const label = obj.label ? String(obj.label).trim() : '';
+                result.push({ url, label: label || url });
+              }
+            }
+          });
+        }
+        const legacy = fallbackUrl ? String(fallbackUrl).trim() : '';
+        if (result.length === 0 && /^https?:\/\//i.test(legacy)) {
+          result.push({ url: legacy, label: legacy });
+        }
+        return result;
+      };
+
       const versionsByAssignment = new Map<string, TaskSubmissionVersion[]>();
       if (tsRes.error) {
         console.warn('task_submissions fetch error:', tsRes.error.message);
@@ -1233,12 +1265,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const aid = String(s.assignment_id);
           const files = normalizeTaskAttachments(s.files);
           const feedbackAttachments = normalizeTaskAttachments(s.feedback_attachments);
+          const submissionLinks = normalizeTaskLinks(s.submission_links, s.submission_url);
+          const feedbackLinks = normalizeTaskLinks(s.feedback_links);
           const arr = versionsByAssignment.get(aid) ?? [];
           arr.push({
             id: s.id ? String(s.id) : undefined,
             versionNumber: Number(s.version_number ?? 1),
             note: String(s.note ?? ''),
-            submissionUrl: s.submission_url ? String(s.submission_url) : undefined,
+            submissionUrl: s.submission_url ? String(s.submission_url) : submissionLinks[0]?.url,
+            submissionLinks,
             files,
             fileNames: files.map((f) => f.name),
             isLate: Boolean(s.is_late),
@@ -1246,6 +1281,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             score: s.score !== null && s.score !== undefined ? Number(s.score) : undefined,
             feedback: s.feedback ? String(s.feedback) : undefined,
             feedbackAttachments,
+            feedbackLinks,
             reviewedBy: s.reviewed_by ? String(s.reviewed_by) : undefined,
             reviewedAt: s.reviewed_at ? String(s.reviewed_at) : undefined,
             status: (s.status as ReviewStatus) ?? 'submitted',
@@ -1275,7 +1311,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-      const allFormats: TaskSubmissionFormat[] = ['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'link'];
+      const allFormats: TaskSubmissionFormat[] = [
+        'text',
+        'image',
+        'pdf',
+        'word',
+        'excel',
+        'powerpoint',
+        'txt',
+        'zip',
+        'link',
+      ];
 
       setTasks(
         (tasksRes.data ?? []).map((t: Record<string, unknown>) => {
@@ -3330,7 +3376,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
-  // --- Tasks (Atomic RPCs + Real Private Storage + Progress + Realtime Notifications) ---
+  // --- Tasks (Atomic RPCs + Real Private Storage 10MB/10 files + Multi-Links + Progress) ---
   const inferTaskMimeType = (file: File): string => {
     if (file.type && file.type.trim() !== '') return file.type;
     const ext = (file.name.split('.').pop() || '').toLowerCase();
@@ -3346,6 +3392,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       ppt: 'application/vnd.ms-powerpoint',
       pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      txt: 'text/plain',
       zip: 'application/zip',
     };
     return map[ext] || 'application/octet-stream';
@@ -3358,13 +3405,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       onProgress?: (percent: number, label: string) => void
     ): Promise<{ ok: true; items: TaskAttachment[] } | { ok: false; error: string }> => {
       if (!files.length) return { ok: true, items: [] };
+      if (files.length > TASK_MAX_FILES) {
+        return { ok: false, error: `สามารถแนบไฟล์ได้ไม่เกิน ${TASK_MAX_FILES} ไฟล์ต่อการส่งหนึ่งครั้ง` };
+      }
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนอัปโหลดไฟล์' };
       const uploaded: TaskAttachment[] = [];
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
-        if (file.size > 5 * 1024 * 1024) {
-          return { ok: false, error: `ไฟล์ "${file.name}" มีขนาดเกิน 5 MB` };
+        if (file.size > TASK_MAX_UPLOAD_BYTES) {
+          return {
+            ok: false,
+            error: `ไฟล์ "${file.name}" มีขนาดเกิน 10 MB (${(file.size / 1024 / 1024).toFixed(2)} MB)`,
+          };
         }
         onProgress?.(
           Math.round((i / files.length) * 80),
@@ -3452,7 +3505,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         p_allowed_formats:
           payload.allowedFormats.length > 0
             ? payload.allowedFormats
-            : ['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'link'],
+            : ['text', 'image', 'pdf', 'word', 'excel', 'powerpoint', 'txt', 'zip', 'link'],
         p_allow_resubmission: payload.allowResubmission,
         p_attachments: attachments,
         p_assigned_student_ids: validStudents,
@@ -3494,6 +3547,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       payload: {
         note: string;
         submissionUrl?: string;
+        submissionLinks?: TaskLinkItem[];
         files?: File[];
         existingFiles?: TaskAttachment[];
         onProgress?: (percent: number, label: string) => void;
@@ -3501,6 +3555,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+
+      const existingCount = payload.existingFiles?.length ?? 0;
+      const newCount = payload.files?.length ?? 0;
+      if (existingCount + newCount > TASK_MAX_FILES) {
+        const msg = `สามารถแนบไฟล์ได้ไม่เกิน ${TASK_MAX_FILES} ไฟล์ต่อการส่งหนึ่งครั้ง`;
+        toast('error', 'จำนวนไฟล์เกินกำหนด', msg);
+        return { ok: false, error: msg };
+      }
+
+      const cleanLinks: TaskLinkItem[] = (payload.submissionLinks ?? [])
+        .map((l) => ({ url: l.url.trim(), label: (l.label || '').trim() || l.url.trim() }))
+        .filter((l) => /^https?:\/\//i.test(l.url));
+      if (cleanLinks.length === 0 && payload.submissionUrl && /^https?:\/\//i.test(payload.submissionUrl.trim())) {
+        cleanLinks.push({ url: payload.submissionUrl.trim(), label: payload.submissionUrl.trim() });
+      }
 
       let uploadedFiles: TaskAttachment[] = [...(payload.existingFiles ?? [])];
       if (payload.files && payload.files.length > 0) {
@@ -3517,7 +3586,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         p_assignment_id: assignmentId,
         p_note: payload.note.trim(),
         p_files: uploadedFiles,
-        p_submission_url: nullableText(payload.submissionUrl),
+        p_submission_url: cleanLinks[0]?.url ?? nullableText(payload.submissionUrl),
+        p_submission_links: cleanLinks,
       });
       if (error) {
         toast('error', 'ส่งงานไม่สำเร็จ', error.message);
@@ -3563,10 +3633,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       score: number,
       feedback: string,
       feedbackFiles?: File[],
-      onProgress?: (percent: number, label: string) => void
+      onProgress?: (percent: number, label: string) => void,
+      feedbackLinks?: TaskLinkItem[]
     ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
       if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+
+      const cleanFbLinks: TaskLinkItem[] = (feedbackLinks ?? [])
+        .map((l) => ({ url: l.url.trim(), label: (l.label || '').trim() || l.url.trim() }))
+        .filter((l) => /^https?:\/\//i.test(l.url));
 
       let fbAttachments: TaskAttachment[] = [];
       if (feedbackFiles && feedbackFiles.length > 0) {
@@ -3585,6 +3660,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         p_score: score,
         p_feedback: feedback.trim(),
         p_feedback_attachments: fbAttachments,
+        p_feedback_links: cleanFbLinks,
       });
       if (error) {
         toast('error', 'บันทึกผลการตรวจไม่สำเร็จ', error.message);

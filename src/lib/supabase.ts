@@ -32,7 +32,10 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
     })
   : null;
 
-export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB strict bucket limit
+export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB default bucket limit
+
+export const TASK_MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB per file for task-attachments & task-submissions
+export const TASK_MAX_FILES = 10; // Max 10 files per task submission / feedback
 
 export const TICKET_EVIDENCE_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per image for ticket-evidence bucket
 

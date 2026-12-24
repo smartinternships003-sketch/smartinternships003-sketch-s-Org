@@ -365,13 +365,18 @@ export interface DailyLog {
   updatedAt: string;
 }
 
-export type TaskSubmissionFormat = 'text' | 'image' | 'pdf' | 'word' | 'excel' | 'powerpoint' | 'link';
+export type TaskSubmissionFormat = 'text' | 'image' | 'pdf' | 'word' | 'excel' | 'powerpoint' | 'txt' | 'zip' | 'link';
 
 export interface TaskAttachment {
   path?: string;
   name: string;
   mime?: string;
   size?: number;
+}
+
+export interface TaskLinkItem {
+  url: string;
+  label?: string;
 }
 
 export interface TaskItem {
@@ -398,6 +403,7 @@ export interface TaskSubmissionVersion {
   versionNumber: number;
   note: string;
   submissionUrl?: string;
+  submissionLinks: TaskLinkItem[];
   fileNames: string[];
   files: TaskAttachment[];
   isLate: boolean;
@@ -405,6 +411,7 @@ export interface TaskSubmissionVersion {
   score?: number;
   feedback?: string;
   feedbackAttachments: TaskAttachment[];
+  feedbackLinks: TaskLinkItem[];
   reviewedBy?: string;
   reviewedAt?: string;
   status: ReviewStatus;
