@@ -261,11 +261,14 @@ export function LeavePage() {
   const cancelSectionRef = useRef<HTMLDivElement>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Cancellation evidence signed URLs
+  // Cancellation evidence signed URLs & direct on-demand fallback fetch
   const [signedCancelEvidenceUrl, setSignedCancelEvidenceUrl] = useState<string | null>(null);
   const [signedCancelReviewUrl, setSignedCancelReviewUrl] = useState<string | null>(null);
   const [cancelEvidenceLoading, setCancelEvidenceLoading] = useState(false);
   const [cancelEvidenceError, setCancelEvidenceError] = useState<string | null>(null);
+  const [directCancelRequests, setDirectCancelRequests] = useState<LeaveCancellationRequest[]>([]);
+  const [directCancelLoading, setDirectCancelLoading] = useState(false);
+  const [directCancelError, setDirectCancelError] = useState<string | null>(null);
 
   // Mentor review state (original leave)
   const [mentorNote, setMentorNote] = useState('');
@@ -564,24 +567,94 @@ export function LeavePage() {
     [activeLeave, leaveHistory]
   );
 
-  const activeLeaveCancelRequests = useMemo(
-    () =>
-      activeLeave
-        ? leaveCancellationRequests
-            .filter((c) => c.leaveId === activeLeave.id)
-            .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-        : [],
-    [activeLeave, leaveCancellationRequests]
-  );
+  // On-demand fetch for cancellation requests whenever a leave detail opens
+  // (protects against Realtime race or stale context cache)
+  const fetchDirectCancelForLeave = useCallback(async (leaveId: string) => {
+    if (!supabase) return;
+    setDirectCancelLoading(true);
+    setDirectCancelError(null);
+    try {
+      const { data, error } = await supabase
+        .from('leave_cancellation_requests')
+        .select('*')
+        .eq('leave_id', leaveId)
+        .order('created_at', { ascending: false });
+      if (error) {
+        setDirectCancelError(error.message || 'ไม่สามารถดึงข้อมูลคำขอยกเลิกใบลาได้');
+        return;
+      }
+      setDirectCancelRequests(
+        (data ?? []).map((c: Record<string, unknown>) => ({
+          id: String(c.id),
+          leaveId: String(c.leave_id),
+          studentId: String(c.student_id),
+          mentorId: c.mentor_id ? String(c.mentor_id) : undefined,
+          teacherId: c.teacher_id ? String(c.teacher_id) : undefined,
+          originalMentorStatus: String(c.original_mentor_status ?? 'submitted'),
+          reason: c.reason ? String(c.reason) : undefined,
+          evidencePath: c.evidence_path ? String(c.evidence_path) : undefined,
+          evidenceName: c.evidence_name ? String(c.evidence_name) : undefined,
+          evidenceMime: c.evidence_mime ? String(c.evidence_mime) : undefined,
+          evidenceSize: c.evidence_size ? Number(c.evidence_size) : undefined,
+          status: (c.status as LeaveCancellationRequest['status']) ?? 'pending',
+          reviewerId: c.reviewer_id ? String(c.reviewer_id) : undefined,
+          reviewNote: c.review_note ? String(c.review_note) : undefined,
+          reviewAttachmentPath: c.review_attachment_path ? String(c.review_attachment_path) : undefined,
+          reviewAttachmentName: c.review_attachment_name ? String(c.review_attachment_name) : undefined,
+          reviewAttachmentMime: c.review_attachment_mime ? String(c.review_attachment_mime) : undefined,
+          reviewAttachmentSize: c.review_attachment_size ? Number(c.review_attachment_size) : undefined,
+          reviewedAt: c.reviewed_at ? String(c.reviewed_at) : undefined,
+          teacherAcknowledged: Boolean(c.teacher_acknowledged),
+          teacherAcknowledgedAt: c.teacher_acknowledged_at ? String(c.teacher_acknowledged_at) : undefined,
+          teacherComment: c.teacher_comment ? String(c.teacher_comment) : undefined,
+          createdAt: String(c.created_at),
+          updatedAt: String(c.updated_at ?? c.created_at),
+        }))
+      );
+    } catch (err) {
+      setDirectCancelError(err instanceof Error ? err.message : 'เกิดข้อผิดพลาดระหว่างโหลดคำขอยกเลิกใบลา');
+    } finally {
+      setDirectCancelLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setDirectCancelRequests([]);
+    setDirectCancelError(null);
+    if (!activeLeave) return;
+    if (activeLeave.cancelRequestStatus && activeLeave.cancelRequestStatus !== 'none') {
+      fetchDirectCancelForLeave(activeLeave.id);
+    }
+  }, [activeLeave?.id, activeLeave?.cancelRequestStatus, activeLeave?.activeCancelRequestId, fetchDirectCancelForLeave]);
+
+  const activeLeaveCancelRequests = useMemo(() => {
+    if (!activeLeave) return [];
+    const byId = new Map<string, LeaveCancellationRequest>();
+    leaveCancellationRequests
+      .filter((c) => c.leaveId === activeLeave.id)
+      .forEach((c) => byId.set(c.id, c));
+    directCancelRequests
+      .filter((c) => c.leaveId === activeLeave.id)
+      .forEach((c) => byId.set(c.id, c));
+    return Array.from(byId.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [activeLeave, leaveCancellationRequests, directCancelRequests]);
 
   const activeCancelRequest = useMemo(() => {
     if (!activeLeave) return null;
+    const pendingRow = activeLeaveCancelRequests.find((c) => c.status === 'pending');
+    if (activeLeave.cancelRequestStatus === 'pending' && pendingRow) return pendingRow;
     if (activeLeave.activeCancelRequestId) {
       const exact = activeLeaveCancelRequests.find((c) => c.id === activeLeave.activeCancelRequestId);
       if (exact) return exact;
     }
-    return activeLeaveCancelRequests[0] ?? null;
+    return pendingRow ?? activeLeaveCancelRequests[0] ?? null;
   }, [activeLeave, activeLeaveCancelRequests]);
+
+  const latestCancelHistoryItem = useMemo(() => {
+    return [...activeLeaveHistory]
+      .reverse()
+      .find((h) => h.eventType === 'cancel_requested');
+  }, [activeLeaveHistory]);
 
   // Keep endDate synced for half-day leave
   useEffect(() => {
@@ -1027,7 +1100,7 @@ export function LeavePage() {
   };
 
   const handleMentorCancelDecision = async (decision: 'approved' | 'rejected') => {
-    if (!activeCancelRequest || actionBusy) return;
+    if (!activeLeave || actionBusy) return;
     setCancelReviewError(null);
     if (decision === 'rejected' && !cancelReviewNote.trim()) {
       const msg = 'กรุณาระบุเหตุผลที่ไม่อนุมัติคำขอยกเลิกใบลาก่อนส่ง';
@@ -1037,11 +1110,14 @@ export function LeavePage() {
     }
     setActionBusy(true);
     try {
+      const cancelReqId =
+        activeCancelRequest && activeCancelRequest.status === 'pending' ? activeCancelRequest.id : '';
       const res = await mentorReviewLeaveCancellation(
-        activeCancelRequest.id,
+        cancelReqId,
         decision,
         cancelReviewNote.trim(),
-        cancelReviewFile
+        cancelReviewFile,
+        activeLeave.id
       );
       if (!res.ok) {
         setCancelReviewError(res.error || 'ไม่สามารถบันทึกผลการพิจารณาคำขอยกเลิกได้');
@@ -1051,6 +1127,7 @@ export function LeavePage() {
       setCancelReviewFile(null);
       setCancelReviewError(null);
       if (cancelReviewFileRef.current) cancelReviewFileRef.current.value = '';
+      await fetchDirectCancelForLeave(activeLeave.id);
     } finally {
       setActionBusy(false);
     }
@@ -1146,8 +1223,45 @@ export function LeavePage() {
     ? getProfileById(activeLeave.teacherId ?? activeLeaveTeacherMatch?.teacherId)
     : undefined;
 
+  const isMatchedMentorForActiveLeave = Boolean(
+    activeLeave &&
+      isMentor &&
+      currentUser.role === 'mentor' &&
+      (activeLeave.mentorId === currentUser.id ||
+        activeLeaveMentorMatch?.mentorId === currentUser.id ||
+        activeCancelRequest?.mentorId === currentUser.id ||
+        mentorMatches.some(
+          (m) => m.studentId === activeLeave.studentId && m.mentorId === currentUser.id && m.status === 'accepted'
+        ))
+  );
+
+  const isMatchedTeacherForActiveLeave = Boolean(
+    activeLeave &&
+      isTeacher &&
+      (activeLeave.teacherId === currentUser.id ||
+        activeLeaveTeacherMatch?.teacherId === currentUser.id ||
+        activeCancelRequest?.teacherId === currentUser.id ||
+        teacherMatches.some(
+          (m) => m.studentId === activeLeave.studentId && m.teacherId === currentUser.id && m.status === 'accepted'
+        ))
+  );
+
   const activeLeaveHasTeacher = Boolean(
-    activeLeave?.teacherId || activeLeaveTeacherMatch?.teacherId
+    activeLeave?.teacherId ||
+      activeLeaveTeacherMatch?.teacherId ||
+      activeCancelRequest?.teacherId ||
+      (activeLeave &&
+        teacherMatches.some((m) => m.studentId === activeLeave.studentId && m.status === 'accepted'))
+  );
+
+  const isPendingCancelState = Boolean(
+    activeLeave &&
+      !activeLeave.isCancelled &&
+      (activeLeave.cancelRequestStatus === 'pending' || activeCancelRequest?.status === 'pending')
+  );
+
+  const shouldShowCancelSection = Boolean(
+    activeLeave && (isPendingCancelState || Boolean(activeCancelRequest) || activeLeave.isCancelled || activeLeave.cancelRequestStatus === 'rejected')
   );
 
   const canStudentEdit =
@@ -1156,7 +1270,7 @@ export function LeavePage() {
     activeLeave!.studentId === currentUser.id &&
     !activeLeave!.isCancelled &&
     activeLeave!.mentorStatus !== 'approved' &&
-    activeLeave!.cancelRequestStatus !== 'pending';
+    !isPendingCancelState;
 
   const canStudentRequestCancel =
     Boolean(activeLeave) &&
@@ -1164,42 +1278,35 @@ export function LeavePage() {
     activeLeave!.studentId === currentUser.id &&
     !activeLeave!.isCancelled &&
     activeLeave!.mentorStatus !== 'rejected' &&
-    activeLeave!.cancelRequestStatus !== 'pending';
+    !isPendingCancelState;
 
   const canMentorReview =
     Boolean(activeLeave) &&
-    isMentor &&
     !activeLeave!.isCancelled &&
-    activeLeave!.cancelRequestStatus !== 'pending' &&
-    (activeLeave!.mentorId === currentUser.id || activeLeaveMentorMatch?.mentorId === currentUser.id);
+    !isPendingCancelState &&
+    isMatchedMentorForActiveLeave;
 
   const canMentorReviewCancel =
     Boolean(activeLeave) &&
-    Boolean(activeCancelRequest) &&
-    isMentor &&
-    activeCancelRequest!.status === 'pending' &&
-    (activeLeave!.mentorId === currentUser.id || activeLeaveMentorMatch?.mentorId === currentUser.id);
+    isPendingCancelState &&
+    isMatchedMentorForActiveLeave;
 
   const canTeacherAck =
     Boolean(activeLeave) &&
-    isTeacher &&
     !activeLeave!.isCancelled &&
-    (activeLeave!.teacherId === currentUser.id || activeLeaveTeacherMatch?.teacherId === currentUser.id);
+    isMatchedTeacherForActiveLeave;
 
   const canTeacherAckCancel =
     Boolean(activeLeave) &&
     Boolean(activeCancelRequest) &&
-    isTeacher &&
-    (activeLeave!.teacherId === currentUser.id || activeLeaveTeacherMatch?.teacherId === currentUser.id);
+    isMatchedTeacherForActiveLeave;
 
   const canReplyInThread =
     Boolean(activeLeave) &&
     (isAdmin ||
       activeLeave!.studentId === currentUser.id ||
-      activeLeave!.mentorId === currentUser.id ||
-      activeLeaveMentorMatch?.mentorId === currentUser.id ||
-      activeLeave!.teacherId === currentUser.id ||
-      activeLeaveTeacherMatch?.teacherId === currentUser.id);
+      isMatchedMentorForActiveLeave ||
+      isMatchedTeacherForActiveLeave);
 
   const resetFilters = () => {
     setSearchQuery('');
@@ -2114,6 +2221,464 @@ export function LeavePage() {
               </button>
             </div>
 
+            {/* Prominent Top Cancellation Request Review & Detail Box */}
+            {shouldShowCancelSection && (() => {
+              const effectiveCancelStatus: LeaveCancellationRequest['status'] = isPendingCancelState
+                ? 'pending'
+                : activeCancelRequest?.status ?? (activeLeave.isCancelled ? 'approved' : 'rejected');
+              const cancelMeta = getCancelStatusMeta(effectiveCancelStatus);
+              const cancelReviewer = activeCancelRequest?.reviewerId
+                ? getProfileById(activeCancelRequest.reviewerId)
+                : activeLeaveMentor;
+              const origStatusKey = activeCancelRequest?.originalMentorStatus ?? activeLeave.mentorStatus;
+              const origMeta = LEAVE_STATUS_META[origStatusKey] ?? {
+                label: origStatusKey,
+                tone: 'gray' as const,
+              };
+              const cancelRequestedAt =
+                activeCancelRequest?.createdAt || latestCancelHistoryItem?.createdAt || '';
+              const cancelReasonDisplay =
+                activeCancelRequest?.reason ||
+                latestCancelHistoryItem?.note ||
+                'ไม่ได้ระบุเหตุผลเพิ่มเติม';
+
+              return (
+                <div
+                  ref={cancelSectionRef}
+                  className={`rounded-xl border-2 p-4 space-y-3 shadow-xs ${
+                    effectiveCancelStatus === 'pending'
+                      ? 'border-[#F59E0B] bg-gradient-to-br from-[#FFFBEB] via-white to-[#FDF2F8]'
+                      : effectiveCancelStatus === 'approved'
+                      ? 'border-[#BBF7D0] bg-[#F0FDF4]/80'
+                      : 'border-[#FECACA] bg-[#FEF2F2]/80'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-bold text-sm text-[#172033] flex items-center gap-2">
+                      <RotateCcw
+                        size={16}
+                        className={
+                          effectiveCancelStatus === 'pending'
+                            ? 'text-[#D97706]'
+                            : effectiveCancelStatus === 'approved'
+                            ? 'text-[#16A34A]'
+                            : 'text-[#DC2626]'
+                        }
+                      />
+                      {effectiveCancelStatus === 'pending'
+                        ? 'คำขอยกเลิกใบลา (รอพี่เลี้ยงพิจารณา)'
+                        : 'สรุปผลการขอยกเลิกใบลา'}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <StatusText tone={cancelMeta.tone} label={cancelMeta.label} />
+                      {effectiveCancelStatus === 'pending' && (
+                        <button
+                          type="button"
+                          onClick={() => fetchDirectCancelForLeave(activeLeave.id)}
+                          disabled={directCancelLoading}
+                          className="p-1 rounded-md border border-[#E6EAF2] bg-white hover:bg-[#F8FAFC] text-[#475569] cursor-pointer"
+                          title="โหลดข้อมูลคำขอยกเลิกล่าสุด"
+                        >
+                          <RefreshCw size={12} className={directCancelLoading ? 'animate-spin' : ''} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {directCancelError && (
+                    <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[#B91C1C] flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle size={14} className="shrink-0" />
+                        ไม่สามารถโหลดรายละเอียดคำขอยกเลิกจากฐานข้อมูลได้ ({directCancelError})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => fetchDirectCancelForLeave(activeLeave.id)}
+                        className="underline font-semibold cursor-pointer shrink-0"
+                      >
+                        ลองใหม่
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Summary Fields Required for Mentor Review */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 rounded-lg border border-[#E6EAF2] bg-white p-3">
+                    <div>
+                      <div className="text-[10px] text-[#64748B]">ชื่อนักศึกษา</div>
+                      <div className="font-semibold text-[#172033] mt-0.5">
+                        {activeLeaveStudent?.fullName ?? 'นักศึกษา'}
+                        {activeLeaveStudent?.studyGroup ? ` (${activeLeaveStudent.studyGroup})` : ''}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[#64748B]">ประเภทใบลา</div>
+                      <div className="font-semibold text-[#172033] mt-0.5">
+                        {(LEAVE_TYPE_META[activeLeave.leaveType] ?? LEAVE_TYPE_META.other).label} •{' '}
+                        {LEAVE_DURATION_LABELS[activeLeave.durationType]}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[#64748B]">วันที่ลา</div>
+                      <div className="font-semibold text-[#172033] mt-0.5">
+                        {formatThaiDate(activeLeave.startDate)}
+                        {activeLeave.endDate !== activeLeave.startDate ? ` – ${formatThaiDate(activeLeave.endDate)}` : ''}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[#64748B]">วันที่และเวลาที่ขอยกเลิก</div>
+                      <div className="font-medium text-[#172033] mt-0.5">
+                        {cancelRequestedAt
+                          ? `${formatThaiDate(cancelRequestedAt)} ${formatThaiTime(cancelRequestedAt)} น.`
+                          : 'กำลังดึงข้อมูลเวลา...'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[#64748B]">สถานะใบลาเดิมก่อนขอยกเลิก</div>
+                      <div className="font-semibold text-[#2563EB] mt-0.5">{origMeta.label}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[#64748B]">จำนวนวันและชั่วโมงที่ได้รับผลกระทบ</div>
+                      <div className="font-medium text-[#172033] mt-0.5">
+                        {activeLeaveDaysInfo?.days ?? 0} วัน ({activeLeaveDaysInfo?.hours ?? 0} ชม.)
+                      </div>
+                    </div>
+                    <div className="sm:col-span-2 pt-1.5 border-t border-[#F1F5F9]">
+                      <div className="text-[10px] text-[#64748B]">เหตุผลที่ขอยกเลิก</div>
+                      <div className="text-[#172033] mt-0.5 whitespace-pre-wrap font-medium">
+                        {cancelReasonDisplay}
+                      </div>
+                    </div>
+                    {activeCancelRequest?.reviewedAt && (
+                      <>
+                        <div>
+                          <div className="text-[10px] text-[#64748B]">พี่เลี้ยงผู้พิจารณาคำขอยกเลิก</div>
+                          <div className="font-medium text-[#172033] mt-0.5">
+                            {cancelReviewer?.fullName ?? 'พี่เลี้ยงสถานประกอบการ'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-[#64748B]">วันและเวลาที่พิจารณา</div>
+                          <div className="font-medium text-[#172033] mt-0.5">
+                            {formatThaiDate(activeCancelRequest.reviewedAt)} {formatThaiTime(activeCancelRequest.reviewedAt)} น.
+                          </div>
+                        </div>
+                      </>
+                    )}
+                    {activeCancelRequest?.reviewNote && (
+                      <div className="sm:col-span-2 pt-1.5 border-t border-[#F1F5F9]">
+                        <div className="text-[10px] text-[#64748B]">หมายเหตุจากพี่เลี้ยง (คำขอยกเลิก)</div>
+                        <div className="text-[#172033] mt-0.5 font-medium whitespace-pre-wrap">
+                          {activeCancelRequest.reviewNote}
+                        </div>
+                      </div>
+                    )}
+                    <div className="sm:col-span-2 pt-1.5 border-t border-[#F1F5F9]">
+                      <div className="text-[10px] text-[#64748B]">การรับทราบของครูนิเทศ (คำขอยกเลิก)</div>
+                      <div className="text-[#172033] mt-0.5">
+                        {!activeLeaveHasTeacher ? (
+                          <span className="text-[#64748B]">ยังไม่มีครูนิเทศ</span>
+                        ) : activeCancelRequest?.teacherAcknowledged ? (
+                          <span className="text-[#15803D] font-semibold">
+                            รับทราบแล้ว
+                            {activeCancelRequest.teacherAcknowledgedAt
+                              ? ` (${formatThaiDate(activeCancelRequest.teacherAcknowledgedAt)} ${formatThaiTime(activeCancelRequest.teacherAcknowledgedAt)} น.)`
+                              : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[#94A3B8]">รอครูนิเทศรับทราบ</span>
+                        )}
+                        {activeCancelRequest?.teacherComment && (
+                          <div className="mt-1 text-[#334155] whitespace-pre-wrap">
+                            ความเห็นครูนิเทศ: {activeCancelRequest.teacherComment}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Cancellation Evidence & Mentor Review Attachment Previews */}
+                  {(activeCancelRequest?.evidencePath || activeCancelRequest?.reviewAttachmentPath) && (
+                    <div className="space-y-2">
+                      {cancelEvidenceLoading && (
+                        <div className="text-[#64748B] flex items-center gap-2">
+                          <Loader2 size={13} className="animate-spin text-[#D97706]" /> กำลังโหลดลิงก์ไฟล์แนบอย่างปลอดภัย...
+                        </div>
+                      )}
+                      {cancelEvidenceError && (
+                        <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[#B91C1C]">
+                          {cancelEvidenceError}
+                        </div>
+                      )}
+                      {activeCancelRequest?.evidencePath && signedCancelEvidenceUrl && (
+                        <div className="rounded-lg border border-[#E6EAF2] bg-white p-2.5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-[#172033] inline-flex items-center gap-1">
+                              <Paperclip size={12} className="text-[#2563EB]" />
+                              หลักฐานจากนักศึกษา: {activeCancelRequest.evidenceName || 'ไฟล์แนบ'}
+                            </span>
+                            <div className="flex items-center gap-2.5">
+                              {isImageFile(
+                                activeCancelRequest.evidenceMime,
+                                activeCancelRequest.evidenceName,
+                                activeCancelRequest.evidencePath
+                              ) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLightbox({
+                                      url: signedCancelEvidenceUrl,
+                                      title: activeCancelRequest.evidenceName || 'หลักฐานคำขอยกเลิก',
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 text-[#DB2777] font-semibold hover:underline cursor-pointer"
+                                >
+                                  <ZoomIn size={12} /> ขยายรูป
+                                </button>
+                              )}
+                              <a
+                                href={signedCancelEvidenceUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
+                              >
+                                <Download size={12} /> เปิด/ดาวน์โหลด
+                              </a>
+                            </div>
+                          </div>
+                          {isImageFile(
+                            activeCancelRequest.evidenceMime,
+                            activeCancelRequest.evidenceName,
+                            activeCancelRequest.evidencePath
+                          ) && (
+                            <img
+                              src={signedCancelEvidenceUrl}
+                              alt="หลักฐานคำขอยกเลิก"
+                              onClick={() =>
+                                setLightbox({
+                                  url: signedCancelEvidenceUrl,
+                                  title: activeCancelRequest.evidenceName || 'หลักฐานคำขอยกเลิก',
+                                })
+                              }
+                              className="max-h-40 rounded border border-[#E6EAF2] object-contain cursor-zoom-in"
+                            />
+                          )}
+                        </div>
+                      )}
+                      {activeCancelRequest?.reviewAttachmentPath && signedCancelReviewUrl && (
+                        <div className="rounded-lg border border-[#FBCFE8] bg-white p-2.5 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-[#9D174D] inline-flex items-center gap-1">
+                              <Paperclip size={12} className="text-[#DB2777]" />
+                              ไฟล์ตอบกลับจากพี่เลี้ยง: {activeCancelRequest.reviewAttachmentName || 'ไฟล์แนบ'}
+                            </span>
+                            <div className="flex items-center gap-2.5">
+                              {isImageFile(
+                                activeCancelRequest.reviewAttachmentMime,
+                                activeCancelRequest.reviewAttachmentName,
+                                activeCancelRequest.reviewAttachmentPath
+                              ) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setLightbox({
+                                      url: signedCancelReviewUrl,
+                                      title: activeCancelRequest.reviewAttachmentName || 'ไฟล์ตอบกลับคำขอยกเลิก',
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 text-[#DB2777] font-semibold hover:underline cursor-pointer"
+                                >
+                                  <ZoomIn size={12} /> ขยายรูป
+                                </button>
+                              )}
+                              <a
+                                href={signedCancelReviewUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
+                              >
+                                <Download size={12} /> เปิด/ดาวน์โหลด
+                              </a>
+                            </div>
+                          </div>
+                          {isImageFile(
+                            activeCancelRequest.reviewAttachmentMime,
+                            activeCancelRequest.reviewAttachmentName,
+                            activeCancelRequest.reviewAttachmentPath
+                          ) && (
+                            <img
+                              src={signedCancelReviewUrl}
+                              alt="ไฟล์ตอบกลับคำขอยกเลิก"
+                              onClick={() =>
+                                setLightbox({
+                                  url: signedCancelReviewUrl,
+                                  title: activeCancelRequest.reviewAttachmentName || 'ไฟล์ตอบกลับคำขอยกเลิก',
+                                })
+                              }
+                              className="max-h-40 rounded border border-[#FBCFE8] object-contain cursor-zoom-in"
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Mentor Review Cancel Request Controls (ALWAYS visible when pending & matched mentor) */}
+                  {canMentorReviewCancel && (
+                    <div className="rounded-lg border border-[#FBCFE8] bg-[#FDF2F8] p-3.5 space-y-3">
+                      <div className="font-semibold text-[#9D174D]">
+                        พิจารณาคำขอยกเลิกใบลา (พี่เลี้ยงสถานประกอบการ)
+                      </div>
+                      <p className="text-[11px] text-[#831843]">
+                        การอนุมัติ/ไม่อนุมัติใบลาเดิมจะถูกระงับไว้ชั่วคราว กรุณาพิจารณาคำขอยกเลิกใบลานี้ก่อน
+                      </p>
+                      {!activeCancelRequest && directCancelLoading && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-[#475569]">
+                          <Loader2 size={13} className="animate-spin text-[#2563EB]" /> กำลังซิงก์ข้อมูลคำขอยกเลิกล่าสุด...
+                        </div>
+                      )}
+                      {cancelReviewError && (
+                        <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[#B91C1C] flex items-center gap-2">
+                          <AlertTriangle size={14} className="shrink-0" />
+                          <span>{cancelReviewError}</span>
+                        </div>
+                      )}
+                      <div>
+                        <label className="block text-[11px] font-medium text-[#172033] mb-1">
+                          หมายเหตุจากพี่เลี้ยง (บังคับระบุเหตุผลกรณีไม่อนุมัติการยกเลิก)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={cancelReviewNote}
+                          onChange={(e) => {
+                            setCancelReviewNote(e.target.value);
+                            if (cancelReviewError) setCancelReviewError(null);
+                          }}
+                          placeholder="พิมพ์หมายเหตุหรือเหตุผลการพิจารณาคำขอยกเลิก..."
+                          className="w-full rounded-lg border border-[#F9A8D4] px-3 py-2 text-xs bg-white"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            ref={cancelReviewFileRef}
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp,application/pdf"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (!f) return;
+                              const err = validateUploadFile(f, ALLOWED_LEAVE_MIME);
+                              if (err) {
+                                toast('error', err);
+                                e.target.value = '';
+                                return;
+                              }
+                              setCancelReviewFile(f);
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => cancelReviewFileRef.current?.click()}
+                            className="inline-flex items-center gap-1 text-[#9D174D] hover:underline font-medium cursor-pointer truncate max-w-[200px]"
+                          >
+                            <Paperclip size={13} className="shrink-0" />
+                            {cancelReviewFile ? cancelReviewFile.name : 'แนบรูป/เอกสาร (ไม่บังคับ)'}
+                          </button>
+                          {cancelReviewFile && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCancelReviewFile(null);
+                                if (cancelReviewFileRef.current) cancelReviewFileRef.current.value = '';
+                              }}
+                              className="text-[#DC2626] hover:underline font-semibold cursor-pointer shrink-0"
+                            >
+                              <X size={13} />
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => handleMentorCancelDecision('approved')}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                          >
+                            {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
+                            อนุมัติการยกเลิก
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => handleMentorCancelDecision('rejected')}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer shadow-xs"
+                          >
+                            {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <XCircle size={14} />}
+                            ไม่อนุมัติการยกเลิก
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Read-only notice for Admin when cancel request is pending */}
+                  {isAdmin && currentUser.role !== 'mentor' && effectiveCancelStatus === 'pending' && (
+                    <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-[11px] text-[#1E40AF]">
+                      โหมดตรวจสอบสำหรับผู้ดูแลระบบ — สามารถตรวจสอบข้อมูลและประวัติทั้งหมดได้ โดยไม่สามารถอนุมัติหรือไม่อนุมัติคำขอยกเลิกแทนพี่เลี้ยงได้
+                    </div>
+                  )}
+
+                  {/* Teacher Acknowledge Cancel Request (NO Approve/Reject) */}
+                  {canTeacherAckCancel && (
+                    <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] p-3 space-y-2">
+                      <div className="font-semibold text-[#1E40AF]">
+                        รับทราบผลการยกเลิกใบลา (ครูนิเทศไม่สามารถอนุมัติ/ไม่อนุมัติคำขอยกเลิกแทนพี่เลี้ยงได้)
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={teacherCancelComment}
+                        onChange={(e) => setTeacherCancelComment(e.target.value)}
+                        placeholder="ความเห็นเพิ่มเติมจากครูนิเทศ (ไม่บังคับ)..."
+                        className="w-full rounded-lg border border-[#BFDBFE] px-3 py-2 text-xs bg-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={handleTeacherCancelAck}
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold cursor-pointer"
+                      >
+                        <CheckCircle2 size={14} />
+                        {activeCancelRequest?.teacherAcknowledged ? 'อัปเดตความเห็นครูนิเทศ' : 'รับทราบผลการยกเลิก'}
+                      </button>
+                    </div>
+                  )}
+
+                  {activeLeaveCancelRequests.length > 1 && (
+                    <div className="pt-2 border-t border-[#E6EAF2] space-y-1.5">
+                      <div className="text-[11px] font-semibold text-[#92400E]">ประวัติคำขอยกเลิกก่อนหน้า</div>
+                      {activeLeaveCancelRequests.slice(1).map((prev) => {
+                        const pm = getCancelStatusMeta(prev.status);
+                        return (
+                          <div
+                            key={prev.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white border border-[#E6EAF2] px-2.5 py-1.5 text-[11px]"
+                          >
+                            <div>
+                              <span className="font-medium text-[#172033]">
+                                {formatThaiDate(prev.createdAt)} {formatThaiTime(prev.createdAt)}
+                              </span>
+                              {prev.reviewNote && <span className="text-[#475569]"> • {prev.reviewNote}</span>}
+                            </div>
+                            <StatusText tone={pm.tone} label={pm.label} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Attendance Conflict Banner */}
             {activeLeave.hasAttendanceConflict && (
               <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-3 text-[#B91C1C] flex items-start gap-2">
@@ -2481,365 +3046,7 @@ export function LeavePage() {
               </div>
             )}
 
-            {/* Dedicated Cancellation Request Detail Card */}
-            {activeCancelRequest && (() => {
-              const cancelMeta = getCancelStatusMeta(activeCancelRequest.status);
-              const cancelReviewer = activeCancelRequest.reviewerId
-                ? getProfileById(activeCancelRequest.reviewerId)
-                : activeLeaveMentor;
-              const origMeta =
-                LEAVE_STATUS_META[activeCancelRequest.originalMentorStatus] ?? {
-                  label: activeCancelRequest.originalMentorStatus,
-                  tone: 'gray' as const,
-                };
-              return (
-                <div
-                  ref={cancelSectionRef}
-                  className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB]/80 p-3.5 space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold text-[#92400E] flex items-center gap-1.5">
-                      <RotateCcw size={15} className="text-[#D97706]" />
-                      รายละเอียดคำขอยกเลิกใบลา
-                    </div>
-                    <StatusText tone={cancelMeta.tone} label={cancelMeta.label} />
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 rounded-lg border border-[#FDE68A]/70 bg-white p-3">
-                    <div>
-                      <div className="text-[10px] text-[#64748B]">สถานะใบลาเดิมก่อนขอยกเลิก</div>
-                      <div className="font-semibold text-[#172033] mt-0.5">{origMeta.label}</div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-[#64748B]">วันและเวลาที่ส่งคำขอยกเลิก</div>
-                      <div className="font-medium text-[#172033] mt-0.5">
-                        {formatThaiDate(activeCancelRequest.createdAt)} {formatThaiTime(activeCancelRequest.createdAt)} น.
-                      </div>
-                    </div>
-                    <div className="sm:col-span-2">
-                      <div className="text-[10px] text-[#64748B]">เหตุผลที่นักศึกษาขอยกเลิก</div>
-                      <div className="text-[#172033] mt-0.5 whitespace-pre-wrap">
-                        {activeCancelRequest.reason || 'ไม่ได้ระบุเหตุผลเพิ่มเติม'}
-                      </div>
-                    </div>
-                    {activeCancelRequest.reviewedAt && (
-                      <>
-                        <div>
-                          <div className="text-[10px] text-[#64748B]">ผู้พิจารณาคำขอยกเลิก</div>
-                          <div className="font-medium text-[#172033] mt-0.5">
-                            {cancelReviewer?.fullName ?? 'พี่เลี้ยงสถานประกอบการ'}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[10px] text-[#64748B]">วันและเวลาที่พิจารณา</div>
-                          <div className="font-medium text-[#172033] mt-0.5">
-                            {formatThaiDate(activeCancelRequest.reviewedAt)} {formatThaiTime(activeCancelRequest.reviewedAt)} น.
-                          </div>
-                        </div>
-                      </>
-                    )}
-                    {activeCancelRequest.reviewNote && (
-                      <div className="sm:col-span-2 pt-1.5 border-t border-[#F1F5F9]">
-                        <div className="text-[10px] text-[#64748B]">หมายเหตุจากพี่เลี้ยง (คำขอยกเลิก)</div>
-                        <div className="text-[#172033] mt-0.5 font-medium whitespace-pre-wrap">
-                          {activeCancelRequest.reviewNote}
-                        </div>
-                      </div>
-                    )}
-                    <div className="sm:col-span-2 pt-1.5 border-t border-[#F1F5F9]">
-                      <div className="text-[10px] text-[#64748B]">การรับทราบของครูนิเทศ (คำขอยกเลิก)</div>
-                      <div className="text-[#172033] mt-0.5">
-                        {!activeLeaveHasTeacher ? (
-                          <span className="text-[#64748B]">ยังไม่มีครูนิเทศ</span>
-                        ) : activeCancelRequest.teacherAcknowledged ? (
-                          <span className="text-[#15803D] font-semibold">
-                            รับทราบแล้ว
-                            {activeCancelRequest.teacherAcknowledgedAt
-                              ? ` (${formatThaiDate(activeCancelRequest.teacherAcknowledgedAt)} ${formatThaiTime(activeCancelRequest.teacherAcknowledgedAt)} น.)`
-                              : ''}
-                          </span>
-                        ) : (
-                          <span className="text-[#94A3B8]">รอครูนิเทศรับทราบ</span>
-                        )}
-                        {activeCancelRequest.teacherComment && (
-                          <div className="mt-1 text-[#334155] whitespace-pre-wrap">
-                            ความเห็นครูนิเทศ: {activeCancelRequest.teacherComment}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Cancellation Evidence & Mentor Review Attachment Previews */}
-                  {(activeCancelRequest.evidencePath || activeCancelRequest.reviewAttachmentPath) && (
-                    <div className="space-y-2">
-                      {cancelEvidenceLoading && (
-                        <div className="text-[#64748B] flex items-center gap-2">
-                          <Loader2 size={13} className="animate-spin text-[#D97706]" /> กำลังโหลดลิงก์ไฟล์แนบอย่างปลอดภัย...
-                        </div>
-                      )}
-                      {cancelEvidenceError && (
-                        <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[#B91C1C]">
-                          {cancelEvidenceError}
-                        </div>
-                      )}
-                      {activeCancelRequest.evidencePath && signedCancelEvidenceUrl && (
-                        <div className="rounded-lg border border-[#E6EAF2] bg-white p-2.5 space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-medium text-[#172033] inline-flex items-center gap-1">
-                              <Paperclip size={12} className="text-[#2563EB]" />
-                              หลักฐานจากนักศึกษา: {activeCancelRequest.evidenceName || 'ไฟล์แนบ'}
-                            </span>
-                            <div className="flex items-center gap-2.5">
-                              {isImageFile(
-                                activeCancelRequest.evidenceMime,
-                                activeCancelRequest.evidenceName,
-                                activeCancelRequest.evidencePath
-                              ) && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      url: signedCancelEvidenceUrl,
-                                      title: activeCancelRequest.evidenceName || 'หลักฐานคำขอยกเลิก',
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 text-[#DB2777] font-semibold hover:underline cursor-pointer"
-                                >
-                                  <ZoomIn size={12} /> ขยายรูป
-                                </button>
-                              )}
-                              <a
-                                href={signedCancelEvidenceUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
-                              >
-                                <Download size={12} /> เปิด/ดาวน์โหลด
-                              </a>
-                            </div>
-                          </div>
-                          {isImageFile(
-                            activeCancelRequest.evidenceMime,
-                            activeCancelRequest.evidenceName,
-                            activeCancelRequest.evidencePath
-                          ) && (
-                            <img
-                              src={signedCancelEvidenceUrl}
-                              alt="หลักฐานคำขอยกเลิก"
-                              onClick={() =>
-                                setLightbox({
-                                  url: signedCancelEvidenceUrl,
-                                  title: activeCancelRequest.evidenceName || 'หลักฐานคำขอยกเลิก',
-                                })
-                              }
-                              className="max-h-40 rounded border border-[#E6EAF2] object-contain cursor-zoom-in"
-                            />
-                          )}
-                        </div>
-                      )}
-                      {activeCancelRequest.reviewAttachmentPath && signedCancelReviewUrl && (
-                        <div className="rounded-lg border border-[#FBCFE8] bg-white p-2.5 space-y-1.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-medium text-[#9D174D] inline-flex items-center gap-1">
-                              <Paperclip size={12} className="text-[#DB2777]" />
-                              ไฟล์ตอบกลับจากพี่เลี้ยง: {activeCancelRequest.reviewAttachmentName || 'ไฟล์แนบ'}
-                            </span>
-                            <div className="flex items-center gap-2.5">
-                              {isImageFile(
-                                activeCancelRequest.reviewAttachmentMime,
-                                activeCancelRequest.reviewAttachmentName,
-                                activeCancelRequest.reviewAttachmentPath
-                              ) && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setLightbox({
-                                      url: signedCancelReviewUrl,
-                                      title: activeCancelRequest.reviewAttachmentName || 'ไฟล์ตอบกลับคำขอยกเลิก',
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 text-[#DB2777] font-semibold hover:underline cursor-pointer"
-                                >
-                                  <ZoomIn size={12} /> ขยายรูป
-                                </button>
-                              )}
-                              <a
-                                href={signedCancelReviewUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 text-[#2563EB] font-semibold hover:underline"
-                              >
-                                <Download size={12} /> เปิด/ดาวน์โหลด
-                              </a>
-                            </div>
-                          </div>
-                          {isImageFile(
-                            activeCancelRequest.reviewAttachmentMime,
-                            activeCancelRequest.reviewAttachmentName,
-                            activeCancelRequest.reviewAttachmentPath
-                          ) && (
-                            <img
-                              src={signedCancelReviewUrl}
-                              alt="ไฟล์ตอบกลับคำขอยกเลิก"
-                              onClick={() =>
-                                setLightbox({
-                                  url: signedCancelReviewUrl,
-                                  title: activeCancelRequest.reviewAttachmentName || 'ไฟล์ตอบกลับคำขอยกเลิก',
-                                })
-                              }
-                              className="max-h-40 rounded border border-[#FBCFE8] object-contain cursor-zoom-in"
-                            />
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Mentor Review Cancel Request Controls */}
-                  {canMentorReviewCancel && (
-                    <div className="rounded-lg border border-[#FBCFE8] bg-[#FDF2F8] p-3 space-y-2.5">
-                      <div className="font-semibold text-[#9D174D]">พิจารณาคำขอยกเลิกใบลา (พี่เลี้ยงสถานประกอบการ)</div>
-                      {cancelReviewError && (
-                        <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[#B91C1C] flex items-center gap-2">
-                          <AlertTriangle size={14} className="shrink-0" />
-                          <span>{cancelReviewError}</span>
-                        </div>
-                      )}
-                      <textarea
-                        rows={2}
-                        value={cancelReviewNote}
-                        onChange={(e) => {
-                          setCancelReviewNote(e.target.value);
-                          if (cancelReviewError) setCancelReviewError(null);
-                        }}
-                        placeholder="พิมพ์ข้อความตอบกลับด้วยตนเอง (บังคับระบุเหตุผลกรณีไม่อนุมัติคำขอยกเลิก)..."
-                        className="w-full rounded-lg border border-[#F9A8D4] px-3 py-2 text-xs bg-white"
-                      />
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <input
-                            ref={cancelReviewFileRef}
-                            type="file"
-                            accept="image/jpeg,image/png,image/webp,application/pdf"
-                            className="hidden"
-                            onChange={(e) => {
-                              const f = e.target.files?.[0];
-                              if (!f) return;
-                              const err = validateUploadFile(f, ALLOWED_LEAVE_MIME);
-                              if (err) {
-                                toast('error', err);
-                                e.target.value = '';
-                                return;
-                              }
-                              setCancelReviewFile(f);
-                            }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => cancelReviewFileRef.current?.click()}
-                            className="inline-flex items-center gap-1 text-[#9D174D] hover:underline font-medium cursor-pointer truncate max-w-[200px]"
-                          >
-                            <Paperclip size={13} className="shrink-0" />
-                            {cancelReviewFile ? cancelReviewFile.name : 'แนบรูป/เอกสาร (ไม่บังคับ)'}
-                          </button>
-                          {cancelReviewFile && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setCancelReviewFile(null);
-                                if (cancelReviewFileRef.current) cancelReviewFileRef.current.value = '';
-                              }}
-                              className="text-[#DC2626] hover:underline font-semibold cursor-pointer shrink-0"
-                            >
-                              <X size={13} />
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            disabled={actionBusy}
-                            onClick={() => handleMentorCancelDecision('approved')}
-                            className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 text-white font-semibold cursor-pointer"
-                          >
-                            {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
-                            อนุมัติการยกเลิกใบลา
-                          </button>
-                          <button
-                            type="button"
-                            disabled={actionBusy}
-                            onClick={() => handleMentorCancelDecision('rejected')}
-                            className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-60 text-white font-semibold cursor-pointer"
-                          >
-                            {actionBusy ? <Loader2 size={14} className="animate-spin" /> : <XCircle size={14} />}
-                            ไม่อนุมัติการยกเลิกใบลา
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Teacher Acknowledge Cancel Request (NO Approve/Reject) */}
-                  {canTeacherAckCancel && (
-                    <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] p-3 space-y-2">
-                      <div className="font-semibold text-[#1E40AF]">
-                        รับทราบผลการยกเลิกใบลา (ครูนิเทศไม่สามารถอนุมัติ/ไม่อนุมัติคำขอยกเลิกแทนพี่เลี้ยงได้)
-                      </div>
-                      <textarea
-                        rows={2}
-                        value={teacherCancelComment}
-                        onChange={(e) => setTeacherCancelComment(e.target.value)}
-                        placeholder="ความเห็นเพิ่มเติมจากครูนิเทศ (ไม่บังคับ)..."
-                        className="w-full rounded-lg border border-[#BFDBFE] px-3 py-2 text-xs bg-white"
-                      />
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={handleTeacherCancelAck}
-                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold cursor-pointer"
-                      >
-                        <CheckCircle2 size={14} />
-                        {activeCancelRequest.teacherAcknowledged ? 'อัปเดตความเห็นครูนิเทศ' : 'รับทราบผลการยกเลิก'}
-                      </button>
-                    </div>
-                  )}
-
-                  {activeLeaveCancelRequests.length > 1 && (
-                    <div className="pt-2 border-t border-[#FDE68A]/80 space-y-1.5">
-                      <div className="text-[11px] font-semibold text-[#92400E]">ประวัติคำขอยกเลิกก่อนหน้า</div>
-                      {activeLeaveCancelRequests.slice(1).map((prev) => {
-                        const pm = getCancelStatusMeta(prev.status);
-                        return (
-                          <div
-                            key={prev.id}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-white/80 border border-[#FDE68A]/60 px-2.5 py-1.5 text-[11px]"
-                          >
-                            <div>
-                              <span className="font-medium text-[#172033]">
-                                {formatThaiDate(prev.createdAt)} {formatThaiTime(prev.createdAt)}
-                              </span>
-                              {prev.reviewNote && <span className="text-[#475569]"> • {prev.reviewNote}</span>}
-                            </div>
-                            <StatusText tone={pm.tone} label={pm.label} />
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* Mentor Notice when Original Leave Review is Suspended */}
-            {isMentor && !activeLeave.isCancelled && activeLeave.cancelRequestStatus === 'pending' && (
-              <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3.5 text-[#92400E] flex items-start gap-2">
-                <AlertTriangle size={16} className="shrink-0 mt-0.5 text-[#D97706]" />
-                <span>
-                  การอนุมัติ/ไม่อนุมัติใบลาเดิมถูกระงับชั่วคราว เนื่องจากมีคำขอยกเลิกใบลารอพิจารณา กรุณาพิจารณาคำขอยกเลิกใบลาด้านบนก่อน
-                </span>
-              </div>
-            )}
+            {/* Original Leave Review Panel (automatically restored if cancel request is rejected!) */}
 
             {/* Mentor Review Panel */}
             {canMentorReview && (

@@ -346,7 +346,8 @@ interface AppContextValue {
     cancelRequestId: string,
     decision: 'approved' | 'rejected',
     note: string,
-    file?: File | null
+    file?: File | null,
+    leaveId?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   teacherAcknowledgeLeaveCancellation: (
     cancelRequestId: string,
@@ -1242,7 +1243,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .from('leave_cancellation_requests')
         .select('*')
         .order('created_at', { ascending: false });
-      if (!leaveCancelRes.error) {
+      if (leaveCancelRes.error) {
+        console.warn('leave_cancellation_requests fetch error:', leaveCancelRes.error.message);
+      } else {
         setLeaveCancellationRequests(
           (leaveCancelRes.data ?? []).map((c: Record<string, unknown>) => ({
             id: String(c.id),
@@ -3503,7 +3506,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cancelRequestId: string,
       decision: 'approved' | 'rejected',
       note: string,
-      file?: File | null
+      file?: File | null,
+      leaveId?: string
     ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
       if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
@@ -3522,15 +3526,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         attMime = up.mime;
         attSize = up.size;
       }
-      const { error } = await client.rpc('mentor_review_leave_cancellation_secure', {
-        p_cancel_request_id: cancelRequestId,
-        p_decision: decision,
-        p_note: nullableText(note),
-        p_attachment_path: attPath,
-        p_attachment_name: attName,
-        p_attachment_mime: attMime,
-        p_attachment_size: attSize,
-      });
+
+      const useByLeaveFallback = !cancelRequestId && Boolean(leaveId);
+      const { error } = useByLeaveFallback
+        ? await client.rpc('mentor_review_leave_cancellation_by_leave_secure', {
+            p_leave_id: leaveId,
+            p_decision: decision,
+            p_note: nullableText(note),
+            p_attachment_path: attPath,
+            p_attachment_name: attName,
+            p_attachment_mime: attMime,
+            p_attachment_size: attSize,
+          })
+        : await client.rpc('mentor_review_leave_cancellation_secure', {
+            p_cancel_request_id: cancelRequestId,
+            p_decision: decision,
+            p_note: nullableText(note),
+            p_attachment_path: attPath,
+            p_attachment_name: attName,
+            p_attachment_mime: attMime,
+            p_attachment_size: attSize,
+          });
+
       if (error) {
         toast('error', 'พิจารณาคำขอยกเลิกไม่สำเร็จ', error.message);
         return { ok: false, error: error.message };
@@ -3539,7 +3556,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       toast(
         'success',
         decision === 'approved' ? 'อนุมัติการยกเลิกใบลาแล้ว' : 'ไม่อนุมัติคำขอยกเลิกใบลา',
-        decision === 'approved' ? 'อัปเดตปฏิทินและยอดวันลาสะสมอัตโนมัติแล้ว' : 'ใบลากลับไปใช้สถานะเดิมแล้ว'
+        decision === 'approved' ? 'อัปเดตปฏิทินและยอดวันลาสะสมอัตโนมัติแล้ว' : 'คืนสถานะใบลาเดิมก่อนส่งคำขอยกเลิกแล้ว'
       );
       return { ok: true };
     },

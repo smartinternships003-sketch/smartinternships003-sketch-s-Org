@@ -44,6 +44,9 @@ export function DashboardPage() {
     tasks,
     taskAssignments,
     leaves,
+    leaveCancellationRequests,
+    mentorMatches,
+    teacherMatches,
     supervisions,
     matchRequests,
     checklist,
@@ -317,21 +320,69 @@ export function DashboardPage() {
     const myPendingMatches = matchRequests.filter((r) => r.matchType === 'mentor_student' && r.status === 'pending').length;
     const pendingLogs = dailyLogs.filter((l) => l.status === 'submitted').length;
     const pendingTasks = taskAssignments.filter((ta) => ta.status === 'submitted').length;
+    const myAcceptedStudentIds = new Set(
+      mentorMatches.filter((m) => m.mentorId === currentUser.id && m.status === 'accepted').map((m) => m.studentId)
+    );
+    const isMyStudentLeave = (lv: typeof leaves[number]) =>
+      lv.mentorId === currentUser.id || myAcceptedStudentIds.has(lv.studentId);
     const pendingLeaves = leaves.filter(
       (lv) =>
         !lv.isCancelled &&
         lv.mentorStatus === 'submitted' &&
-        (lv.mentorId === currentUser.id || getActiveMentorMatch(lv.studentId)?.mentorId === currentUser.id)
+        lv.cancelRequestStatus !== 'pending' &&
+        isMyStudentLeave(lv)
     ).length;
+    const pendingCancelLeaves = leaves.filter(
+      (lv) =>
+        !lv.isCancelled &&
+        lv.cancelRequestStatus === 'pending' &&
+        isMyStudentLeave(lv)
+    );
 
     return (
       <div className="space-y-6">
         <RoleBanner user={currentUser} actionTo="/tasks" actionLabel="มอบหมายงานใหม่" />
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+
+        {pendingCancelLeaves.length > 0 && (
+          <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle size={20} className="text-[#D97706] shrink-0 mt-0.5" />
+              <div className="text-sm text-[#92400E]">
+                <strong className="font-semibold">
+                  มีคำขอยกเลิกใบลารอพิจารณา {pendingCancelLeaves.length} รายการ
+                </strong>{' '}
+                — กรุณาเปิดพิจารณาเพื่ออนุมัติหรือไม่อนุมัติการยกเลิก (การอนุมัติใบลาเดิมจะถูกระงับชั่วคราว)
+              </div>
+            </div>
+            <Link
+              to={
+                pendingCancelLeaves.length === 1
+                  ? `/leave?leaveId=${pendingCancelLeaves[0].id}&tab=cancel`
+                  : '/leave?view=cancel_pending'
+              }
+              className="px-3.5 py-2 rounded-lg bg-[#D97706] hover:bg-[#B45309] text-white text-xs font-semibold whitespace-nowrap shrink-0 self-start sm:self-center"
+            >
+              พิจารณาคำขอยกเลิก ({pendingCancelLeaves.length})
+            </Link>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <KpiCard label="คำขอจับคู่รออนุมัติ" value={`${myPendingMatches}`} sub="ระบบจับคู่พี่เลี้ยง" accent="pink" to="/matching" />
           <KpiCard label="บันทึกประจำวันรอตรวจ" value={`${pendingLogs}`} sub="พร้อมลงนามรับรอง" accent="blue" to="/logs" />
           <KpiCard label="งานที่นักศึกษาส่งแล้ว" value={`${pendingTasks}`} sub="รอให้คะแนน" accent="blue" to="/tasks" />
           <KpiCard label="ใบลารอพิจารณา" value={`${pendingLeaves}`} sub="คลิกเพื่อเปิดรายการรออนุมัติ" accent="pink" to="/leave?view=pending" />
+          <KpiCard
+            label="คำขอยกเลิกใบลา"
+            value={`${pendingCancelLeaves.length}`}
+            sub={pendingCancelLeaves.length > 0 ? 'รอพี่เลี้ยงพิจารณา' : 'ไม่มีคำขอค้าง'}
+            accent="pink"
+            to={
+              pendingCancelLeaves.length === 1
+                ? `/leave?leaveId=${pendingCancelLeaves[0].id}&tab=cancel`
+                : '/leave?view=cancel_pending'
+            }
+          />
         </div>
 
         <QuickActionsGrid
@@ -348,19 +399,48 @@ export function DashboardPage() {
 
   // ---------------- TEACHER DASHBOARD ----------------
   if (currentUser.role === 'teacher') {
-    const supervisedCount = profiles.filter((p) => p.role === 'student' && getActiveTeacherMatch(p.id)?.teacherId === currentUser.id).length;
+    const myTeacherStudentIds = new Set(
+      teacherMatches.filter((m) => m.teacherId === currentUser.id && m.status === 'accepted').map((m) => m.studentId)
+    );
+    const supervisedCount = profiles.filter((p) => p.role === 'student' && myTeacherStudentIds.has(p.id)).length;
     const upcomingVisits = supervisions.filter((s) => s.teacherId === currentUser.id && !s.completedAt).length;
     const unackLeaves = leaves.filter(
       (l) =>
         !l.isCancelled &&
         l.mentorStatus === 'approved' &&
         !l.teacherAcknowledged &&
-        (l.teacherId === currentUser.id || getActiveTeacherMatch(l.studentId)?.teacherId === currentUser.id)
+        (l.teacherId === currentUser.id || myTeacherStudentIds.has(l.studentId))
     ).length;
+    const unackCancelLeaveIds = new Set(
+      leaveCancellationRequests
+        .filter((c) => !c.teacherAcknowledged && (c.teacherId === currentUser.id || myTeacherStudentIds.has(c.studentId)))
+        .map((c) => c.leaveId)
+    );
 
     return (
       <div className="space-y-6">
         <RoleBanner user={currentUser} actionTo="/supervision" actionLabel="นัดหมายนิเทศ" />
+
+        {unackCancelLeaveIds.size > 0 && (
+          <div className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <AlertTriangle size={20} className="text-[#2563EB] shrink-0 mt-0.5" />
+              <div className="text-sm text-[#1E40AF]">
+                <strong className="font-semibold">
+                  มีคำขอยกเลิกใบลารอครูนิเทศรับทราบ {unackCancelLeaveIds.size} รายการ
+                </strong>{' '}
+                — กดเพื่อดูรายละเอียดและบันทึกรับทราบ
+              </div>
+            </div>
+            <Link
+              to="/leave?view=cancel_teacher_ack"
+              className="px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold whitespace-nowrap shrink-0 self-start sm:self-center"
+            >
+              ดูคำขอยกเลิก ({unackCancelLeaveIds.size})
+            </Link>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <KpiCard label="นักศึกษาในความดูแล" value={`${supervisedCount}`} sub={activeRound?.name ?? 'ยังไม่มีรอบฝึกงาน'} accent="blue" to="/matching" />
           <KpiCard label="กำหนดนิเทศที่รออยู่" value={`${upcomingVisits}`} sub="ออนไลน์และเข้าพบ" accent="pink" to="/supervision" />

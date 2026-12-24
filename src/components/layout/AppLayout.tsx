@@ -115,6 +115,8 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       navigate(n.linkPath);
     } else if (n.ticketId) {
       navigate(`/tickets/${n.ticketId}`);
+    } else if (n.category === 'leave') {
+      navigate('/leave?view=cancel_pending');
     } else {
       navigate('/notifications');
     }
