@@ -101,6 +101,12 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
     if (item.to === '/matching' && currentUser.role === 'teacher') {
       return { ...item, label: 'จับคู่นักศึกษา' };
     }
+    if (item.to === '/tasks') {
+      if (currentUser.role === 'student') return { ...item, label: 'ส่งงาน' };
+      if (currentUser.role === 'mentor') return { ...item, label: 'มอบหมายงานและตรวจงาน' };
+      if (currentUser.role === 'teacher') return { ...item, label: 'งานนิเทศและติดตามผลงาน' };
+      if (currentUser.role === 'admin') return { ...item, label: 'ภาพรวมและตรวจสอบงาน' };
+    }
     return item;
   });
 
@@ -117,6 +123,8 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       navigate(`/tickets/${n.ticketId}`);
     } else if (n.category === 'leave') {
       navigate('/leave?view=cancel_pending');
+    } else if (n.category === 'task') {
+      navigate('/tasks');
     } else {
       navigate('/notifications');
     }
@@ -125,7 +133,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   const bottomNav = [
     { to: '/', label: 'หน้าหลัก', icon: LayoutDashboard },
     { to: '/attendance', label: 'ลงเวลา', icon: Clock },
-    { to: '/tasks', label: 'งาน', icon: ClipboardList },
+    { to: '/tasks', label: currentUser.role === 'student' ? 'ส่งงาน' : 'งาน', icon: ClipboardList },
     { to: '/chat', label: 'แชต', icon: MessageSquare },
     { to: '/profile', label: 'โปรไฟล์', icon: UserCircle2 },
   ];

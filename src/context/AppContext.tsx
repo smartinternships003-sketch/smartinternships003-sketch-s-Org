@@ -42,7 +42,11 @@ import type {
   StudyLevel,
   SupervisionItem,
   TaskAssignment,
+  TaskAttachment,
+  TaskExtensionRequest,
   TaskItem,
+  TaskSubmissionFormat,
+  TaskSubmissionVersion,
   TeacherMatch,
   Ticket,
   TicketCategory,
@@ -310,11 +314,43 @@ interface AppContextValue {
   reviewDailyLog: (logId: string, status: ReviewStatus, feedback: string, mentorSignature?: string) => Promise<void>;
 
   // Tasks
-  createTask: (payload: { title: string; description: string; priority: TaskItem['priority']; dueAt: string; maxScore: number; assignedStudentIds: string[] }) => Promise<void>;
-  submitTaskVersion: (assignmentId: string, note: string, fileNames: string[]) => Promise<void>;
-  requestTaskExtension: (assignmentId: string, requestedDueAt: string, reason: string) => Promise<void>;
-  reviewTaskSubmission: (assignmentId: string, status: ReviewStatus, score: number, feedback: string) => Promise<void>;
-  reviewTaskExtension: (assignmentId: string, status: ReviewStatus) => Promise<void>;
+  tasksLoadError: string | null;
+  createTask: (payload: {
+    title: string;
+    description: string;
+    priority: TaskItem['priority'];
+    assignmentMode: 'individual' | 'group';
+    groupName?: string;
+    dueAt: string;
+    maxScore: number;
+    allowedFormats: TaskSubmissionFormat[];
+    allowResubmission: boolean;
+    files?: File[];
+    assignedStudentIds: string[];
+  }) => Promise<{ ok: boolean; taskId?: string; error?: string }>;
+  submitTaskVersion: (
+    assignmentId: string,
+    payload: { note: string; submissionUrl?: string; files?: File[] }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  requestTaskExtension: (
+    assignmentId: string,
+    requestedDueAt: string,
+    reason: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  reviewTaskSubmission: (
+    assignmentId: string,
+    status: 'approved' | 'revision_requested',
+    score: number,
+    feedback: string,
+    feedbackFiles?: File[]
+  ) => Promise<{ ok: boolean; error?: string }>;
+  reviewTaskExtension: (
+    assignmentId: string,
+    status: 'approved' | 'rejected',
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  getTaskFileSignedUrl: (bucket: 'task-attachments' | 'task-submissions', path: string) => Promise<string | null>;
+  triggerUpcomingTaskReminders: () => Promise<void>;
 
   // Leave
   submitLeaveRequest: (payload: {
@@ -454,6 +490,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [dailyLogs, setDailyLogs] = useState<DailyLog[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [taskAssignments, setTaskAssignments] = useState<TaskAssignment[]>([]);
+  const [tasksLoadError, setTasksLoadError] = useState<string | null>(null);
   const [leaves, setLeaves] = useState<LeaveRequest[]>([]);
   const [leaveCancellationRequests, setLeaveCancellationRequests] = useState<LeaveCancellationRequest[]>([]);
   const [leaveMessages, setLeaveMessages] = useState<LeaveMessage[]>([]);
@@ -544,6 +581,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDailyLogs([]);
     setTasks([]);
     setTaskAssignments([]);
+    setTasksLoadError(null);
     setLeaves([]);
     setLeaveCancellationRequests([]);
     setLeaveMessages([]);
@@ -704,6 +742,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         logsRes,
         tasksRes,
         taRes,
+        tsRes,
+        terRes,
         leavesRes,
         critRes,
         evalRes,
@@ -733,7 +773,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         supabase.from('attendance_corrections').select('*').order('created_at', { ascending: false }),
         supabase.from('daily_logs').select('*').order('log_date', { ascending: false }),
         supabase.from('tasks').select('*').order('created_at', { ascending: false }),
-        supabase.from('task_assignments').select('*'),
+        supabase.from('task_assignments').select('*').order('created_at', { ascending: false }),
+        supabase.from('task_submissions').select('*').order('version_number', { ascending: true }),
+        supabase.from('task_extension_requests').select('*').order('created_at', { ascending: false }),
         supabase.from('leave_requests').select('*').order('created_at', { ascending: false }),
         supabase.from('evaluation_criteria').select('*').order('sort_order', { ascending: true }),
         supabase.from('evaluations').select('*'),
@@ -1136,31 +1178,153 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }))
       );
 
+      const taskErr = [tasksRes.error, taRes.error].find(Boolean);
+      if (taskErr) {
+        console.warn('tasks fetch error:', taskErr.message);
+        setTasksLoadError(taskErr.message);
+      } else {
+        setTasksLoadError(null);
+      }
+
+      const normalizeTaskAttachments = (raw: unknown): TaskAttachment[] => {
+        if (!Array.isArray(raw)) return [];
+        return raw
+          .map((item): TaskAttachment | null => {
+            if (typeof item === 'string' && item.trim()) return { name: item.trim() };
+            if (item && typeof item === 'object') {
+              const obj = item as Record<string, unknown>;
+              const name = String(obj.name ?? obj.fileName ?? obj.path ?? '').trim();
+              if (!name) return null;
+              return {
+                path: obj.path ? String(obj.path) : undefined,
+                name,
+                mime: obj.mime ? String(obj.mime) : undefined,
+                size: obj.size !== undefined && obj.size !== null ? Number(obj.size) : undefined,
+              };
+            }
+            return null;
+          })
+          .filter((x): x is TaskAttachment => Boolean(x));
+      };
+
+      const assignedIdsByTask = new Map<string, string[]>();
+      (taRes.data ?? []).forEach((ta: Record<string, unknown>) => {
+        const tid = String(ta.task_id);
+        const sid = String(ta.student_id);
+        const arr = assignedIdsByTask.get(tid) ?? [];
+        if (!arr.includes(sid)) arr.push(sid);
+        assignedIdsByTask.set(tid, arr);
+      });
+
+      const versionsByAssignment = new Map<string, TaskSubmissionVersion[]>();
+      if (tsRes.error) {
+        console.warn('task_submissions fetch error:', tsRes.error.message);
+      } else {
+        (tsRes.data ?? []).forEach((s: Record<string, unknown>) => {
+          const aid = String(s.assignment_id);
+          const files = normalizeTaskAttachments(s.files);
+          const feedbackAttachments = normalizeTaskAttachments(s.feedback_attachments);
+          const arr = versionsByAssignment.get(aid) ?? [];
+          arr.push({
+            id: s.id ? String(s.id) : undefined,
+            versionNumber: Number(s.version_number ?? 1),
+            note: String(s.note ?? ''),
+            submissionUrl: s.submission_url ? String(s.submission_url) : undefined,
+            files,
+            fileNames: files.map((f) => f.name),
+            isLate: Boolean(s.is_late),
+            submittedAt: String(s.submitted_at ?? s.created_at ?? new Date().toISOString()),
+            score: s.score !== null && s.score !== undefined ? Number(s.score) : undefined,
+            feedback: s.feedback ? String(s.feedback) : undefined,
+            feedbackAttachments,
+            reviewedBy: s.reviewed_by ? String(s.reviewed_by) : undefined,
+            reviewedAt: s.reviewed_at ? String(s.reviewed_at) : undefined,
+            status: (s.status as ReviewStatus) ?? 'submitted',
+          });
+          versionsByAssignment.set(aid, arr);
+        });
+      }
+
+      const extByAssignment = new Map<string, TaskExtensionRequest[]>();
+      if (terRes.error) {
+        console.warn('task_extension_requests fetch error:', terRes.error.message);
+      } else {
+        (terRes.data ?? []).forEach((e: Record<string, unknown>) => {
+          const aid = String(e.assignment_id);
+          const arr = extByAssignment.get(aid) ?? [];
+          arr.push({
+            id: e.id ? String(e.id) : undefined,
+            requestedDueAt: String(e.requested_due_at),
+            reason: String(e.reason ?? ''),
+            status: (e.status as ReviewStatus) ?? 'submitted',
+            mentorNote: e.mentor_note ? String(e.mentor_note) : undefined,
+            reviewerId: e.reviewer_id ? String(e.reviewer_id) : undefined,
+            reviewedAt: e.reviewed_at ? String(e.reviewed_at) : undefined,
+            createdAt: e.created_at ? String(e.created_at) : undefined,
+          });
+          extByAssignment.set(aid, arr);
+        });
+      }
+
+      const allFormats: TaskSubmissionFormat[] = ['text', 'image', 'pdf', 'word', 'excel', 'link'];
+
       setTasks(
-        (tasksRes.data ?? []).map((t: Record<string, unknown>) => ({
-          id: String(t.id),
-          mentorId: String(t.mentor_id),
-          roundId: String(t.round_id),
-          title: String(t.title),
-          description: String(t.description ?? ''),
-          priority: (t.priority as TaskItem['priority']) ?? 'medium',
-          dueAt: String(t.due_at),
-          maxScore: Number(t.max_score ?? 10),
-          assignedStudentIds: [],
-          createdAt: String(t.created_at),
-        }))
+        (tasksRes.data ?? []).map((t: Record<string, unknown>) => {
+          const tid = String(t.id);
+          const stuIds = assignedIdsByTask.get(tid) ?? [];
+          const rawFormats = Array.isArray(t.allowed_formats)
+            ? (t.allowed_formats as string[]).filter((f): f is TaskSubmissionFormat =>
+                allFormats.includes(f as TaskSubmissionFormat)
+              )
+            : allFormats;
+          const ownerRoleRaw = String(t.owner_role ?? '').toLowerCase();
+          return {
+            id: tid,
+            mentorId: String(t.mentor_id),
+            ownerRole: ownerRoleRaw === 'teacher' ? 'teacher' : 'mentor',
+            roundId: String(t.round_id),
+            title: String(t.title),
+            description: String(t.description ?? ''),
+            priority: (t.priority as TaskItem['priority']) ?? 'medium',
+            assignmentMode:
+              String(t.assignment_mode ?? '') === 'group' || stuIds.length > 1 ? 'group' : 'individual',
+            groupName: t.group_name ? String(t.group_name) : undefined,
+            dueAt: String(t.due_at),
+            maxScore: Number(t.max_score ?? 10),
+            allowedFormats: rawFormats.length > 0 ? rawFormats : allFormats,
+            allowResubmission: t.allow_resubmission !== false,
+            attachments: normalizeTaskAttachments(t.attachments),
+            assignedStudentIds: stuIds,
+            createdAt: String(t.created_at),
+          };
+        })
       );
 
       setTaskAssignments(
-        (taRes.data ?? []).map((ta: Record<string, unknown>) => ({
-          id: String(ta.id),
-          taskId: String(ta.task_id),
-          studentId: String(ta.student_id),
-          status: (ta.status as TaskAssignment['status']) ?? 'assigned',
-          extendedDueAt: ta.extended_due_at ? String(ta.extended_due_at) : undefined,
-          latestScore: ta.latest_score !== null ? Number(ta.latest_score) : undefined,
-          versions: [],
-        }))
+        (taRes.data ?? []).map((ta: Record<string, unknown>) => {
+          const aid = String(ta.id);
+          const exts = extByAssignment.get(aid) ?? [];
+          const pendingOrLatestExt = exts.find((x) => x.status === 'submitted') ?? exts[0];
+          const versions = (versionsByAssignment.get(aid) ?? []).sort(
+            (a, b) => a.versionNumber - b.versionNumber
+          );
+          return {
+            id: aid,
+            taskId: String(ta.task_id),
+            studentId: String(ta.student_id),
+            status: (ta.status as TaskAssignment['status']) ?? 'assigned',
+            extendedDueAt: ta.extended_due_at ? String(ta.extended_due_at) : undefined,
+            latestScore:
+              ta.latest_score !== null && ta.latest_score !== undefined
+                ? Number(ta.latest_score)
+                : undefined,
+            versions,
+            extensionRequest: pendingOrLatestExt,
+            extensionRequests: exts,
+            createdAt: ta.created_at ? String(ta.created_at) : undefined,
+            updatedAt: ta.updated_at ? String(ta.updated_at) : undefined,
+          };
+        })
       );
 
       setLeaves(
@@ -1626,6 +1790,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'leave_cancellation_requests' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'task_assignments' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'task_submissions' }, () => {
+        refreshAllData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'task_extension_requests' }, () => {
         refreshAllData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
@@ -3145,116 +3321,237 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [refreshAllData, requireClient, toast]
   );
 
-  // --- Tasks ---
-  const createTask = useCallback(
-    async (payload: { title: string; description: string; priority: TaskItem['priority']; dueAt: string; maxScore: number; assignedStudentIds: string[] }) => {
+  // --- Tasks (Atomic RPCs + Real Private Storage + Realtime Notifications) ---
+  const uploadTaskFiles = useCallback(
+    async (bucket: 'task-attachments' | 'task-submissions', files: File[]): Promise<{ ok: true; items: TaskAttachment[] } | { ok: false; error: string }> => {
+      if (!files.length) return { ok: true, items: [] };
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) return;
-      const { data: created, error } = await client
-        .from('tasks')
-        .insert({
-          mentor_id: currentUser.id,
-          round_id: activeRound.id,
-          title: payload.title,
-          description: payload.description,
-          priority: payload.priority,
-          due_at: payload.dueAt,
-          max_score: payload.maxScore,
-        })
-        .select('id')
-        .single();
-      if (error || !created) {
-        toast('error', 'มอบหมายงานไม่สำเร็จ', error?.message);
-        return;
-      }
-      const validStudents = payload.assignedStudentIds.filter(isValidUuid);
-      if (validStudents.length > 0) {
-        const { error: assignErr } = await client.from('task_assignments').insert(
-          validStudents.map((studentId) => ({ task_id: created.id, student_id: studentId }))
-        );
-        if (assignErr) {
-          toast('error', 'สร้างงานสำเร็จแต่มอบหมายนักศึกษาไม่สำเร็จ', assignErr.message);
-          return;
+      if (!client || !currentUser) return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนอัปโหลดไฟล์' };
+      const uploaded: TaskAttachment[] = [];
+      for (const file of files) {
+        if (file.size > 5 * 1024 * 1024) {
+          return { ok: false, error: `ไฟล์ "${file.name}" มีขนาดเกิน 5 MB` };
         }
+        const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const safePath = `${currentUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+        const { error: upErr } = await client.storage.from(bucket).upload(safePath, file, {
+          contentType: file.type || 'application/octet-stream',
+          upsert: false,
+        });
+        if (upErr) {
+          return { ok: false, error: `อัปโหลด "${file.name}" ไม่สำเร็จ: ${upErr.message}` };
+        }
+        uploaded.push({
+          path: safePath,
+          name: file.name,
+          mime: file.type || undefined,
+          size: file.size,
+        });
+      }
+      return { ok: true, items: uploaded };
+    },
+    [currentUser, requireClient]
+  );
+
+  const getTaskFileSignedUrl = useCallback(
+    async (bucket: 'task-attachments' | 'task-submissions', path: string): Promise<string | null> => {
+      const client = requireClient();
+      if (!client || !path) return null;
+      const { data, error } = await client.storage.from(bucket).createSignedUrl(path, 3600);
+      if (error || !data?.signedUrl) return null;
+      return data.signedUrl;
+    },
+    [requireClient]
+  );
+
+  const createTask = useCallback(
+    async (payload: {
+      title: string;
+      description: string;
+      priority: TaskItem['priority'];
+      assignmentMode: 'individual' | 'group';
+      groupName?: string;
+      dueAt: string;
+      maxScore: number;
+      allowedFormats: TaskSubmissionFormat[];
+      allowResubmission: boolean;
+      files?: File[];
+      assignedStudentIds: string[];
+    }): Promise<{ ok: boolean; taskId?: string; error?: string }> => {
+      const client = requireClient();
+      if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const validStudents = payload.assignedStudentIds.filter(isValidUuid);
+      if (validStudents.length === 0) {
+        return { ok: false, error: 'กรุณาเลือกนักศึกษาอย่างน้อย 1 คน' };
+      }
+
+      let attachments: TaskAttachment[] = [];
+      if (payload.files && payload.files.length > 0) {
+        const up = await uploadTaskFiles('task-attachments', payload.files);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดไฟล์ประกอบไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        attachments = up.items;
+      }
+
+      const isoDue = payload.dueAt ? new Date(payload.dueAt).toISOString() : null;
+      const { data, error } = await client.rpc('create_task_secure', {
+        p_title: payload.title.trim(),
+        p_description: payload.description.trim(),
+        p_priority: payload.priority,
+        p_due_at: isoDue,
+        p_max_score: payload.maxScore,
+        p_assignment_mode: payload.assignmentMode,
+        p_group_name: nullableText(payload.groupName),
+        p_allowed_formats: payload.allowedFormats.length > 0 ? payload.allowedFormats : ['text', 'image', 'pdf', 'word', 'excel', 'link'],
+        p_allow_resubmission: payload.allowResubmission,
+        p_attachments: attachments,
+        p_assigned_student_ids: validStudents,
+        p_round_id: activeRound?.id ?? null,
+      });
+      if (error) {
+        toast('error', 'มอบหมายงานไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
       }
       await refreshAllData();
-      toast('success', 'มอบหมายงานเรียบร้อย');
+      toast('success', 'มอบหมายงานเรียบร้อย', 'ระบบส่งแจ้งเตือนไปยังนักศึกษาที่เลือกแล้ว');
+      return { ok: true, taskId: data ? String(data) : undefined };
     },
-    [activeRound, currentUser, refreshAllData, requireClient, toast]
+    [activeRound, currentUser, refreshAllData, requireClient, toast, uploadTaskFiles]
   );
 
   const submitTaskVersion = useCallback(
-    async (assignmentId: string, note: string, fileNames: string[]) => {
+    async (
+      assignmentId: string,
+      payload: { note: string; submissionUrl?: string; files?: File[] }
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser) return;
-      const { count } = await client
-        .from('task_submissions')
-        .select('id', { count: 'exact', head: true })
-        .eq('assignment_id', assignmentId);
-      const { error } = await client.from('task_submissions').insert({
-        assignment_id: assignmentId,
-        student_id: currentUser.id,
-        version_number: (count ?? 0) + 1,
-        note,
-        files: fileNames,
-      });
-      if (error) toast('error', 'ส่งงานไม่สำเร็จ', error.message);
-      else {
-        await client.from('task_assignments').update({ status: 'submitted' }).eq('id', assignmentId);
-        await refreshAllData();
-        toast('success', 'ส่งงานเรียบร้อย');
+      if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+
+      let uploadedFiles: TaskAttachment[] = [];
+      if (payload.files && payload.files.length > 0) {
+        const up = await uploadTaskFiles('task-submissions', payload.files);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดไฟล์งานไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        uploadedFiles = up.items;
       }
+
+      const { error } = await client.rpc('submit_task_version_secure', {
+        p_assignment_id: assignmentId,
+        p_note: payload.note.trim(),
+        p_files: uploadedFiles,
+        p_submission_url: nullableText(payload.submissionUrl),
+      });
+      if (error) {
+        toast('error', 'ส่งงานไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
+      await refreshAllData();
+      toast('success', 'ส่งงานเรียบร้อยแล้ว', 'ระบบแจ้งเตือนผู้มอบหมายงานเพื่อรอตรวจแล้ว');
+      return { ok: true };
     },
-    [currentUser, refreshAllData, requireClient, toast]
+    [currentUser, refreshAllData, requireClient, toast, uploadTaskFiles]
   );
 
   const requestTaskExtension = useCallback(
-    async (assignmentId: string, requestedDueAt: string, reason: string) => {
+    async (
+      assignmentId: string,
+      requestedDueAt: string,
+      reason: string
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser) return;
-      const { error } = await client.from('task_extension_requests').insert({
-        assignment_id: assignmentId,
-        student_id: currentUser.id,
-        requested_due_at: requestedDueAt,
-        reason,
+      if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const isoDue = requestedDueAt ? new Date(requestedDueAt).toISOString() : null;
+      const { error } = await client.rpc('request_task_extension_secure', {
+        p_assignment_id: assignmentId,
+        p_requested_due_at: isoDue,
+        p_reason: reason.trim(),
       });
-      if (error) toast('error', 'ขอขยายเวลาไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'ส่งคำขอขยายเวลาแล้ว');
+      if (error) {
+        toast('error', 'ขอขยายเวลาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
       }
+      await refreshAllData();
+      toast('success', 'ส่งคำขอขยายเวลาแล้ว');
+      return { ok: true };
     },
     [currentUser, refreshAllData, requireClient, toast]
   );
 
   const reviewTaskSubmission = useCallback(
-    async (assignmentId: string, status: ReviewStatus, score: number, feedback: string) => {
+    async (
+      assignmentId: string,
+      status: 'approved' | 'revision_requested',
+      score: number,
+      feedback: string,
+      feedbackFiles?: File[]
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser) return;
-      await client
-        .from('task_assignments')
-        .update({ status: status === 'approved' ? 'approved' : 'revision_requested', latest_score: score })
-        .eq('id', assignmentId);
-      await client
-        .from('task_submissions')
-        .update({ status, score, feedback, reviewed_by: currentUser.id, reviewed_at: new Date().toISOString() })
-        .eq('assignment_id', assignmentId);
+      if (!client || !currentUser) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+
+      let fbAttachments: TaskAttachment[] = [];
+      if (feedbackFiles && feedbackFiles.length > 0) {
+        const up = await uploadTaskFiles('task-submissions', feedbackFiles);
+        if (!up.ok) {
+          toast('error', 'อัปโหลดไฟล์ตอบกลับไม่สำเร็จ', up.error);
+          return { ok: false, error: up.error };
+        }
+        fbAttachments = up.items;
+      }
+
+      const { error } = await client.rpc('review_task_submission_secure', {
+        p_assignment_id: assignmentId,
+        p_status: status,
+        p_score: score,
+        p_feedback: feedback.trim(),
+        p_feedback_attachments: fbAttachments,
+      });
+      if (error) {
+        toast('error', 'บันทึกผลการตรวจไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
       await refreshAllData();
-      toast('success', 'ตรวจงานและให้คะแนนเรียบร้อย');
+      toast(
+        'success',
+        status === 'approved' ? 'ตรวจผ่านและบันทึกคะแนนแล้ว' : 'ส่งกลับให้นักศึกษาแก้ไขแล้ว'
+      );
+      return { ok: true };
     },
-    [currentUser, refreshAllData, requireClient, toast]
+    [currentUser, refreshAllData, requireClient, toast, uploadTaskFiles]
   );
 
   const reviewTaskExtension = useCallback(
-    async (assignmentId: string, status: ReviewStatus) => {
+    async (
+      assignmentId: string,
+      status: 'approved' | 'rejected',
+      note?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
-      await client.from('task_extension_requests').update({ status, reviewed_at: new Date().toISOString() }).eq('assignment_id', assignmentId);
+      if (!client) return { ok: false, error: 'ยังไม่ได้เชื่อมต่อ Supabase' };
+      const { error } = await client.rpc('review_task_extension_secure', {
+        p_assignment_id: assignmentId,
+        p_status: status,
+        p_note: nullableText(note),
+      });
+      if (error) {
+        toast('error', 'อัปเดตคำขอขยายเวลาไม่สำเร็จ', error.message);
+        return { ok: false, error: error.message };
+      }
       await refreshAllData();
-      toast('success', 'อัปเดตคำขอขยายเวลาแล้ว');
+      toast('success', status === 'approved' ? 'อนุมัติขยายเวลาแล้ว' : 'ปฏิเสธคำขอขยายเวลาแล้ว');
+      return { ok: true };
     },
     [refreshAllData, requireClient, toast]
   );
+
+  const triggerUpcomingTaskReminders = useCallback(async () => {
+    const client = requireClient();
+    if (!client || !currentUser || currentUser.role !== 'student') return;
+    await client.rpc('notify_upcoming_due_tasks');
+  }, [currentUser, requireClient]);
 
   // --- Leaves (Strict RPC + Private Storage + Timeline + Replies) ---
   const uploadLeaveEvidenceFile = useCallback(
@@ -4226,11 +4523,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         reviewAttendanceCorrection,
         saveDailyLog,
         reviewDailyLog,
+        tasksLoadError,
         createTask,
         submitTaskVersion,
         requestTaskExtension,
         reviewTaskSubmission,
         reviewTaskExtension,
+        getTaskFileSignedUrl,
+        triggerUpcomingTaskReminders,
         submitLeaveRequest,
         updateOrCancelLeave,
         mentorReviewLeave,

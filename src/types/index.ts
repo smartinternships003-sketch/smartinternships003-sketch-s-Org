@@ -365,28 +365,60 @@ export interface DailyLog {
   updatedAt: string;
 }
 
+export type TaskSubmissionFormat = 'text' | 'image' | 'pdf' | 'word' | 'excel' | 'link';
+
+export interface TaskAttachment {
+  path?: string;
+  name: string;
+  mime?: string;
+  size?: number;
+}
+
 export interface TaskItem {
   id: string;
   mentorId: string;
+  ownerRole: 'mentor' | 'teacher';
   roundId: string;
   title: string;
   description: string;
   priority: 'low' | 'medium' | 'high' | 'urgent';
+  assignmentMode: 'individual' | 'group';
+  groupName?: string;
   dueAt: string;
   maxScore: number;
+  allowedFormats: TaskSubmissionFormat[];
+  allowResubmission: boolean;
+  attachments: TaskAttachment[];
   assignedStudentIds: string[];
   createdAt: string;
 }
 
 export interface TaskSubmissionVersion {
+  id?: string;
   versionNumber: number;
   note: string;
+  submissionUrl?: string;
   fileNames: string[];
+  files: TaskAttachment[];
   isLate: boolean;
   submittedAt: string;
   score?: number;
   feedback?: string;
+  feedbackAttachments: TaskAttachment[];
+  reviewedBy?: string;
+  reviewedAt?: string;
   status: ReviewStatus;
+}
+
+export interface TaskExtensionRequest {
+  id?: string;
+  requestedDueAt: string;
+  reason: string;
+  status: ReviewStatus;
+  mentorNote?: string;
+  reviewerId?: string;
+  reviewedAt?: string;
+  createdAt?: string;
 }
 
 export interface TaskAssignment {
@@ -397,11 +429,10 @@ export interface TaskAssignment {
   extendedDueAt?: string;
   latestScore?: number;
   versions: TaskSubmissionVersion[];
-  extensionRequest?: {
-    requestedDueAt: string;
-    reason: string;
-    status: ReviewStatus;
-  };
+  extensionRequest?: TaskExtensionRequest;
+  extensionRequests?: TaskExtensionRequest[];
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type LeaveType = 'sick' | 'personal' | 'other';

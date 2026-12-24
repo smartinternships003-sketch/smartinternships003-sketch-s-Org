@@ -95,7 +95,7 @@ export function DashboardPage() {
     const remainingHours = Math.max(0, Number((reqHours - totalHours).toFixed(2)));
     const percent = Math.min(100, Math.round((totalHours / reqHours) * 100));
     const pendingTasks = taskAssignments.filter(
-      (ta) => ta.studentId === currentUser.id && ['assigned', 'in_progress', 'revision_requested'].includes(ta.status)
+      (ta) => ta.studentId === currentUser.id && ['assigned', 'in_progress', 'revision_requested', 'late'].includes(ta.status)
     ).length;
     const myLogsCount = dailyLogs.filter((l) => l.studentId === currentUser.id).length;
     const completedDocs = checklist.filter((c) => c.studentId === currentUser.id && c.isCompleted).length;
@@ -164,10 +164,11 @@ export function DashboardPage() {
             accent="pink"
           />
           <KpiCard
-            label="งานที่ค้างส่ง"
+            label="งานที่ยังไม่ได้ส่ง"
             value={`${pendingTasks}`}
             sub={`บันทึกแล้ว ${myLogsCount} วัน`}
             accent="blue"
+            to="/tasks?filter=unsubmitted"
           />
           <KpiCard
             label="เอกสารฝึกงาน"
@@ -319,7 +320,10 @@ export function DashboardPage() {
   if (currentUser.role === 'mentor') {
     const myPendingMatches = matchRequests.filter((r) => r.matchType === 'mentor_student' && r.status === 'pending').length;
     const pendingLogs = dailyLogs.filter((l) => l.status === 'submitted').length;
-    const pendingTasks = taskAssignments.filter((ta) => ta.status === 'submitted').length;
+    const myTaskIds = new Set(tasks.filter((t) => t.mentorId === currentUser.id).map((t) => t.id));
+    const pendingTasks = taskAssignments.filter(
+      (ta) => myTaskIds.has(ta.taskId) && ta.status === 'submitted'
+    ).length;
     const myAcceptedStudentIds = new Set(
       mentorMatches.filter((m) => m.mentorId === currentUser.id && m.status === 'accepted').map((m) => m.studentId)
     );
@@ -370,7 +374,7 @@ export function DashboardPage() {
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <KpiCard label="คำขอจับคู่รออนุมัติ" value={`${myPendingMatches}`} sub="ระบบจับคู่พี่เลี้ยง" accent="pink" to="/matching" />
           <KpiCard label="บันทึกประจำวันรอตรวจ" value={`${pendingLogs}`} sub="พร้อมลงนามรับรอง" accent="blue" to="/logs" />
-          <KpiCard label="งานที่นักศึกษาส่งแล้ว" value={`${pendingTasks}`} sub="รอให้คะแนน" accent="blue" to="/tasks" />
+          <KpiCard label="งานที่นักศึกษาส่งแล้ว" value={`${pendingTasks}`} sub="รอตรวจและให้คะแนน" accent="blue" to="/tasks?filter=submitted" />
           <KpiCard label="ใบลารอพิจารณา" value={`${pendingLeaves}`} sub="คลิกเพื่อเปิดรายการรออนุมัติ" accent="pink" to="/leave?view=pending" />
           <KpiCard
             label="คำขอยกเลิกใบลา"
@@ -451,9 +455,9 @@ export function DashboardPage() {
         <QuickActionsGrid
           items={[
             { to: '/matching', title: 'จับคู่นักศึกษา', desc: 'ส่งคำขอหรือสร้างรหัส QR Code สำหรับครูนิเทศ', icon: Users },
+            { to: '/tasks', title: 'งานนิเทศและติดตามผลงาน', desc: 'มอบหมายงานนิเทศและติดตามงานจากสถานประกอบการ', icon: ClipboardList },
             { to: '/supervision', title: 'ตารางและบันทึกผลนิเทศ', desc: 'นัดหมายออนไลน์/เข้าพบ และแนบหลักฐาน', icon: MapPin },
             { to: '/evaluation', title: 'แบบประเมินครูนิเทศ', desc: 'ให้คะแนนตามเกณฑ์วิทยาลัยและ Export PDF', icon: ShieldCheck },
-            { to: '/reports', title: 'รายงานสรุปและเอกสาร A4', desc: 'พิมพ์รายงานพร้อมช่องลงลายมือชื่อ 3 ฝ่าย', icon: BookOpen },
           ]}
         />
       </div>
