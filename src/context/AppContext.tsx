@@ -1223,6 +1223,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setTasksLoadError(null);
       }
 
+      const parseStorageRef = (
+        rawPathInput: string,
+        rawBucketInput: string
+      ): { path: string; bucket?: TaskAttachment['bucket'] } => {
+        let p = rawPathInput.trim().replace(/^\/+/, '');
+        let b: TaskAttachment['bucket'] =
+          rawBucketInput === 'task-attachments' || rawBucketInput === 'task-submissions'
+            ? rawBucketInput
+            : undefined;
+        // Handle full legacy Supabase Storage URLs if any were stored
+        const urlMatch = p.match(/\/storage\/v1\/object\/(?:sign|public|authenticated)\/([^/?#]+)\/([^?#]+)/i);
+        if (urlMatch) {
+          const matchedBucket = urlMatch[1];
+          if (matchedBucket === 'task-attachments' || matchedBucket === 'task-submissions') {
+            b = matchedBucket;
+          }
+          p = urlMatch[2].replace(/^\/+/, '');
+        }
+        // Strip redundant bucket prefix if accidentally stored inside path
+        if (p.startsWith('task-submissions/')) {
+          b = b ?? 'task-submissions';
+          p = p.slice('task-submissions/'.length).replace(/^\/+/, '');
+        } else if (p.startsWith('task-attachments/')) {
+          b = b ?? 'task-attachments';
+          p = p.slice('task-attachments/'.length).replace(/^\/+/, '');
+        }
+        return { path: p, bucket: b };
+      };
+
       const normalizeTaskAttachments = (raw: unknown): TaskAttachment[] => {
         if (!Array.isArray(raw)) return [];
         return raw
@@ -1230,32 +1259,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (typeof item === 'string' && item.trim()) {
               const trimmed = item.trim();
               const isLikelyPath = trimmed.includes('/') && !/^https?:\/\//i.test(trimmed);
-              const cleaned = isLikelyPath ? trimmed.replace(/^\/+/, '') : undefined;
+              const parsed = isLikelyPath ? parseStorageRef(trimmed, '') : null;
               const baseName = trimmed.split('/').pop() || trimmed;
-              return { name: baseName, path: cleaned };
+              return { name: baseName, path: parsed?.path || undefined, bucket: parsed?.bucket };
             }
             if (item && typeof item === 'object') {
               const obj = item as Record<string, unknown>;
               const rawPath = String(
                 obj.path ?? obj.file_path ?? obj.storagePath ?? obj.storage_path ?? ''
-              )
-                .trim()
-                .replace(/^\/+/, '');
+              ).trim();
               const rawBucket = String(obj.bucket ?? obj.bucket_name ?? '').trim();
-              const bucket: TaskAttachment['bucket'] =
+              const parsed = rawPath ? parseStorageRef(rawPath, rawBucket) : { path: '', bucket: undefined };
+              const explicitBucket: TaskAttachment['bucket'] =
                 rawBucket === 'task-attachments' || rawBucket === 'task-submissions'
                   ? rawBucket
-                  : undefined;
+                  : parsed.bucket;
               const name = String(
-                obj.name ?? obj.fileName ?? obj.file_name ?? (rawPath ? rawPath.split('/').pop() : '') ?? ''
+                obj.name ?? obj.fileName ?? obj.file_name ?? (parsed.path ? parsed.path.split('/').pop() : '') ?? ''
               ).trim();
-              if (!name && !rawPath) return null;
+              if (!name && !parsed.path) return null;
               const mimeRaw = String(obj.mime ?? obj.contentType ?? obj.content_type ?? obj.type ?? '').trim();
               const sizeRaw = obj.size ?? obj.file_size;
               return {
-                path: rawPath || undefined,
-                bucket,
-                name: name || rawPath.split('/').pop() || 'ไฟล์แนบ',
+                path: parsed.path || undefined,
+                bucket: explicitBucket,
+                name: name || parsed.path.split('/').pop() || 'ไฟล์แนบ',
                 mime: mimeRaw || undefined,
                 size:
                   sizeRaw !== undefined && sizeRaw !== null && Number.isFinite(Number(sizeRaw))
@@ -3510,14 +3538,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const msg = (rawMessage || '').trim();
     const lower = msg.toLowerCase();
     if (!msg) return 'ไม่สามารถสร้างลิงก์เปิดไฟล์ได้ กรุณาลองใหม่อีกครั้ง';
+    if (lower.includes('database schema is invalid') || lower.includes('incompatible') || lower.includes('databaseinvalidobjectdefinition')) {
+      return 'ระบบจัดเก็บไฟล์ Supabase Storage แจ้งข้อผิดพลาด Schema/Policy ไม่ตรงกัน (กรุณารัน supabase/migrations/0024_fix_storage_schema_and_task_files.sql และตรวจด้วย supabase/diagnostics/check_task_storage_schema.sql)';
+    }
     if (lower.includes('bucket not found')) {
       return `ไม่พบพื้นที่จัดเก็บไฟล์ (${bucket || 'storage'}) กรุณาตรวจสอบการตั้งค่า Supabase Storage`;
     }
     if (lower.includes('object not found') || lower.includes('not found') || lower.includes('404')) {
-      return 'ไม่พบไฟล์ในระบบจัดเก็บ หรือบัญชีของคุณไม่มีสิทธิ์เข้าถึงไฟล์นี้ (ตรวจสอบ Storage Policy ใน Migration 0023)';
+      return 'ไม่พบไฟล์ในระบบจัดเก็บ หรือบัญชีของคุณไม่มีสิทธิ์เข้าถึงไฟล์นี้ (ตรวจสอบ Storage Policy ใน Migration 0024)';
     }
     if (lower.includes('row-level security') || lower.includes('permission') || lower.includes('unauthorized') || lower.includes('403')) {
-      return 'คุณไม่มีสิทธิ์เข้าถึงไฟล์นี้ตามสิทธิ์ของบทบาท (กรุณาตรวจสอบการรัน Migration 0023)';
+      return 'คุณไม่มีสิทธิ์เข้าถึงไฟล์นี้ตามสิทธิ์ของบทบาท (กรุณาตรวจสอบการรัน Migration 0024)';
     }
     if (lower.includes('jwt') || lower.includes('expired') || lower.includes('token')) {
       return 'เซสชันการเข้าสู่ระบบหมดอายุ กรุณากดลองใหม่หรือเข้าสู่ระบบอีกครั้ง';
@@ -3537,16 +3568,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!client) {
         return { url: null, error: 'ยังไม่ได้เชื่อมต่อฐานข้อมูล Supabase' };
       }
-      const cleanPath = String(path || '').trim().replace(/^\/+/, '');
+      let effBucket: 'task-attachments' | 'task-submissions' = bucket;
+      let cleanPath = String(path || '').trim().replace(/^\/+/, '');
+      // Strip full URL or redundant bucket prefix safely
+      const urlMatch = cleanPath.match(/\/storage\/v1\/object\/(?:sign|public|authenticated)\/([^/?#]+)\/([^?#]+)/i);
+      if (urlMatch) {
+        if (urlMatch[1] === 'task-attachments' || urlMatch[1] === 'task-submissions') {
+          effBucket = urlMatch[1];
+        }
+        cleanPath = urlMatch[2].replace(/^\/+/, '');
+      }
+      if (cleanPath.startsWith('task-submissions/')) {
+        effBucket = 'task-submissions';
+        cleanPath = cleanPath.slice('task-submissions/'.length).replace(/^\/+/, '');
+      } else if (cleanPath.startsWith('task-attachments/')) {
+        effBucket = 'task-attachments';
+        cleanPath = cleanPath.slice('task-attachments/'.length).replace(/^\/+/, '');
+      }
       if (!cleanPath) {
         return { url: null, error: 'ไม่พบตำแหน่งจัดเก็บไฟล์ (file_path ว่างเปล่า)' };
       }
       try {
         const ttlSeconds = 3600;
-        const { data, error } = await client.storage.from(bucket).createSignedUrl(cleanPath, ttlSeconds);
+        let { data, error } = await client.storage.from(effBucket).createSignedUrl(cleanPath, ttlSeconds);
+
+        // Retry once with decoded path ONLY if a legacy percent-encoded path returned "not found"
+        if (
+          (error || !data?.signedUrl) &&
+          cleanPath.includes('%') &&
+          (error?.message || '').toLowerCase().includes('not found')
+        ) {
+          try {
+            const decoded = decodeURIComponent(cleanPath).replace(/^\/+/, '');
+            if (decoded && decoded !== cleanPath) {
+              const retryRes = await client.storage.from(effBucket).createSignedUrl(decoded, ttlSeconds);
+              data = retryRes.data;
+              error = retryRes.error;
+            }
+          } catch {
+            // Keep original error
+          }
+        }
+
         if (error || !data?.signedUrl) {
-          const reason = mapStorageSignedUrlError(error?.message, bucket);
-          console.warn(`[Storage SignedUrl] bucket=${bucket} path=${cleanPath} error=`, error?.message);
+          const reason = mapStorageSignedUrlError(error?.message, effBucket);
+          console.warn('[Storage SignedUrl Error]', {
+            bucket: effBucket,
+            path: cleanPath,
+            errorName: error?.name,
+            statusCode: (error as { statusCode?: unknown } | null)?.statusCode,
+            message: error?.message,
+          });
           return { url: null, error: reason };
         }
         return {
@@ -3556,8 +3628,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        console.warn(`[Storage SignedUrl Exception] bucket=${bucket} path=${cleanPath}`, message);
-        return { url: null, error: mapStorageSignedUrlError(message, bucket) };
+        console.warn('[Storage SignedUrl Exception]', { bucket: effBucket, path: cleanPath, message });
+        return { url: null, error: mapStorageSignedUrlError(message, effBucket) };
       }
     },
     [requireClient]
