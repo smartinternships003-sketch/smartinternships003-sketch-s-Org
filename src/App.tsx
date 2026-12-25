@@ -51,6 +51,7 @@ const MIGRATION_FILES = [
   'supabase/migrations/0022_task_review_edit_and_info_request.sql',
   'supabase/migrations/0023_fix_task_storage_access_and_mp4.sql',
   'supabase/migrations/0024_fix_storage_schema_and_task_files.sql',
+  'supabase/migrations/0025_fix_supervisions_rls_and_workflow.sql',
 ];
 
 class ErrorBoundary extends React.Component<

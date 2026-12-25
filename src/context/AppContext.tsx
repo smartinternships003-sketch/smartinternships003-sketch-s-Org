@@ -40,6 +40,7 @@ import type {
   ReviewStatus,
   ShiftType,
   StudyLevel,
+  SupervisionEvidenceItem,
   SupervisionItem,
   TaskAssignment,
   TaskAttachment,
@@ -58,6 +59,7 @@ import type {
 } from '../types';
 import { calculateNetHours, calculateProfileCompletion, getGradeLabel } from '../data/constants';
 import {
+  MAX_UPLOAD_BYTES,
   STORAGE_BUCKETS,
   TASK_MAX_FILES,
   TASK_MAX_UPLOAD_BYTES,
@@ -136,6 +138,7 @@ interface AppContextValue {
   announcements: Announcement[];
   confidentialReports: ConfidentialReport[];
   supervisions: SupervisionItem[];
+  supervisionsLoadError: string | null;
   checklist: DocumentChecklistItem[];
   auditLogs: AuditLogItem[];
   ticketsReady: boolean | null;
@@ -443,9 +446,30 @@ interface AppContextValue {
   toggleChecklistItem: (id: string, fileName?: string) => Promise<void>;
 
   // Supervision
-  scheduleSupervision: (payload: { studentId: string; mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }) => Promise<void>;
-  respondSupervision: (id: string, status: 'confirmed' | 'reschedule_requested', note?: string) => Promise<void>;
-  recordSupervisionResult: (id: string, summary: string, strengths: string, recommendations: string, evidenceNames: string[]) => Promise<void>;
+  scheduleSupervision: (payload: {
+    studentId: string;
+    mode: 'onsite' | 'online';
+    scheduledAt: string;
+    locationOrLink: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  rescheduleSupervision: (
+    id: string,
+    payload: { mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  respondSupervision: (
+    id: string,
+    status: 'confirmed' | 'reschedule_requested',
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  recordSupervisionResult: (
+    id: string,
+    summary: string,
+    strengths: string,
+    recommendations: string,
+    evidenceFiles?: File[],
+    existingEvidence?: SupervisionEvidenceItem[]
+  ) => Promise<{ ok: boolean; error?: string }>;
+  getSupervisionEvidenceSignedUrl: (path: string) => Promise<{ url: string | null; error?: string }>;
 
   // Support Tickets & Granular Admin Management
   refreshTickets: () => Promise<void>;
@@ -540,6 +564,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [confidentialReports, setConfidentialReports] = useState<ConfidentialReport[]>([]);
   const [supervisions, setSupervisions] = useState<SupervisionItem[]>([]);
+  const [supervisionsLoadError, setSupervisionsLoadError] = useState<string | null>(null);
   const [checklist, setChecklist] = useState<DocumentChecklistItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [ticketsReady, setTicketsReady] = useState<boolean | null>(null);
@@ -631,6 +656,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAnnouncements([]);
     setConfidentialReports([]);
     setSupervisions([]);
+    setSupervisionsLoadError(null);
     setChecklist([]);
     setAuditLogs([]);
     setTicketsReady(null);
@@ -1773,26 +1799,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         })
       );
 
+      if (supRes.error) {
+        console.error('[Supervisions Fetch Error]', {
+          code: supRes.error.code,
+          message: supRes.error.message,
+          details: supRes.error.details,
+          hint: supRes.error.hint,
+        });
+        setSupervisionsLoadError(supRes.error.message || 'ไม่สามารถโหลดข้อมูลการนิเทศได้');
+      } else {
+        setSupervisionsLoadError(null);
+      }
+
       setSupervisions(
-        (supRes.data ?? []).map((s: Record<string, unknown>) => ({
-          id: String(s.id),
-          teacherId: String(s.teacher_id),
-          studentId: String(s.student_id),
-          mentorId: s.mentor_id ? String(s.mentor_id) : undefined,
-          roundId: String(s.round_id),
-          visitNumber: Number(s.visit_number ?? 1),
-          mode: (s.mode as 'onsite' | 'online') ?? 'onsite',
-          scheduledAt: String(s.scheduled_at),
-          locationOrLink: String(s.location_or_link ?? ''),
-          studentStatus: (s.student_status as SupervisionItem['studentStatus']) ?? 'pending',
-          rescheduleNote: s.reschedule_note ? String(s.reschedule_note) : undefined,
-          mentorNotified: Boolean(s.mentor_notified_at),
-          summary: s.summary ? String(s.summary) : undefined,
-          strengths: s.strengths ? String(s.strengths) : undefined,
-          recommendations: s.recommendations ? String(s.recommendations) : undefined,
-          evidenceNames: Array.isArray(s.evidence_files) ? (s.evidence_files as string[]) : [],
-          completedAt: s.completed_at ? String(s.completed_at) : undefined,
-        }))
+        (supRes.data ?? []).map((s: Record<string, unknown>) => {
+          const rawEv = Array.isArray(s.evidence_files) ? s.evidence_files : [];
+          const evidenceFiles: SupervisionEvidenceItem[] = rawEv
+            .map((entry): SupervisionEvidenceItem | null => {
+              if (typeof entry === 'string') {
+                const trimmed = entry.trim();
+                return trimmed ? { name: trimmed } : null;
+              }
+              if (entry && typeof entry === 'object') {
+                const obj = entry as Record<string, unknown>;
+                const name = String(obj.name ?? obj.file_name ?? obj.path ?? '').trim();
+                const path = obj.path ? String(obj.path).trim() : undefined;
+                if (!name && !path) return null;
+                return {
+                  name: name || (path ? path.split('/').pop() || 'ไฟล์หลักฐาน' : 'ไฟล์หลักฐาน'),
+                  path: path || undefined,
+                  mime: obj.mime ? String(obj.mime) : undefined,
+                  size: typeof obj.size === 'number' ? obj.size : undefined,
+                };
+              }
+              return null;
+            })
+            .filter((x): x is SupervisionEvidenceItem => Boolean(x));
+
+          return {
+            id: String(s.id),
+            teacherId: String(s.teacher_id),
+            studentId: String(s.student_id),
+            mentorId: s.mentor_id ? String(s.mentor_id) : undefined,
+            roundId: String(s.round_id),
+            visitNumber: Number(s.visit_number ?? 1),
+            mode: (s.mode as 'onsite' | 'online') ?? 'onsite',
+            scheduledAt: String(s.scheduled_at),
+            locationOrLink: String(s.location_or_link ?? ''),
+            studentStatus: (s.student_status as SupervisionItem['studentStatus']) ?? 'pending',
+            rescheduleNote: s.reschedule_note ? String(s.reschedule_note) : undefined,
+            mentorNotified: Boolean(s.mentor_notified_at),
+            summary: s.summary ? String(s.summary) : undefined,
+            strengths: s.strengths ? String(s.strengths) : undefined,
+            recommendations: s.recommendations ? String(s.recommendations) : undefined,
+            evidenceNames: evidenceFiles.map((e) => e.name),
+            evidenceFiles,
+            completedAt: s.completed_at ? String(s.completed_at) : undefined,
+          };
+        })
       );
 
       setChecklist(
@@ -1939,6 +2003,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'task_extension_requests' }, () => {
         refreshAllData();
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'supervisions' }, () => {
+        refreshAllData();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_permissions' }, () => {
         refreshAdminPermissions();
       })
@@ -1968,7 +2035,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const getActiveMentorMatch = useCallback(
     (studentId: string) =>
       mentorMatches.find(
-        (m) => m.studentId === studentId && (!activeRound || m.roundId === activeRound.id) && m.status === 'accepted'
+        (m) =>
+          m.studentId === studentId &&
+          (!activeRound || m.roundId === activeRound.id) &&
+          m.status === 'accepted' &&
+          !m.endedAt
       ),
     [mentorMatches, activeRound]
   );
@@ -1976,7 +2047,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const getActiveTeacherMatch = useCallback(
     (studentId: string) =>
       teacherMatches.find(
-        (m) => m.studentId === studentId && (!activeRound || m.roundId === activeRound.id) && m.status === 'accepted'
+        (m) =>
+          m.studentId === studentId &&
+          (!activeRound || m.roundId === activeRound.id) &&
+          m.status === 'accepted' &&
+          !m.endedAt
       ),
     [teacherMatches, activeRound]
   );
@@ -4491,72 +4566,430 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   // --- Supervision ---
+  const mapSupervisionRow = useCallback((s: Record<string, unknown>): SupervisionItem => {
+    const rawEv = Array.isArray(s.evidence_files) ? s.evidence_files : [];
+    const evidenceFiles: SupervisionEvidenceItem[] = rawEv
+      .map((entry): SupervisionEvidenceItem | null => {
+        if (typeof entry === 'string') {
+          const trimmed = entry.trim();
+          return trimmed ? { name: trimmed } : null;
+        }
+        if (entry && typeof entry === 'object') {
+          const obj = entry as Record<string, unknown>;
+          const name = String(obj.name ?? obj.file_name ?? obj.path ?? '').trim();
+          const path = obj.path ? String(obj.path).trim() : undefined;
+          if (!name && !path) return null;
+          return {
+            name: name || (path ? path.split('/').pop() || 'ไฟล์หลักฐาน' : 'ไฟล์หลักฐาน'),
+            path: path || undefined,
+            mime: obj.mime ? String(obj.mime) : undefined,
+            size: typeof obj.size === 'number' ? obj.size : undefined,
+          };
+        }
+        return null;
+      })
+      .filter((x): x is SupervisionEvidenceItem => Boolean(x));
+
+    return {
+      id: String(s.id),
+      teacherId: String(s.teacher_id),
+      studentId: String(s.student_id),
+      mentorId: s.mentor_id ? String(s.mentor_id) : undefined,
+      roundId: String(s.round_id),
+      visitNumber: Number(s.visit_number ?? 1),
+      mode: (s.mode as 'onsite' | 'online') ?? 'onsite',
+      scheduledAt: String(s.scheduled_at),
+      locationOrLink: String(s.location_or_link ?? ''),
+      studentStatus: (s.student_status as SupervisionItem['studentStatus']) ?? 'pending',
+      rescheduleNote: s.reschedule_note ? String(s.reschedule_note) : undefined,
+      mentorNotified: Boolean(s.mentor_notified_at),
+      summary: s.summary ? String(s.summary) : undefined,
+      strengths: s.strengths ? String(s.strengths) : undefined,
+      recommendations: s.recommendations ? String(s.recommendations) : undefined,
+      evidenceNames: evidenceFiles.map((e) => e.name),
+      evidenceFiles,
+      completedAt: s.completed_at ? String(s.completed_at) : undefined,
+    };
+  }, []);
+
   const scheduleSupervision = useCallback(
-    async (payload: { studentId: string; mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }) => {
+    async (payload: {
+      studentId: string;
+      mode: 'onsite' | 'online';
+      scheduledAt: string;
+      locationOrLink: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client || !currentUser || !activeRound) {
-        if (!activeRound) toast('warning', 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน');
-        return;
+      if (!client || !currentUser) {
+        const msg = 'กรุณาเข้าสู่ระบบก่อนนัดหมายนิเทศ';
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
       }
+      if (currentUser.role !== 'teacher') {
+        const msg = 'เฉพาะครูนิเทศที่ได้รับมอบหมายเท่านั้นที่สามารถสร้างนัดหมายนิเทศได้';
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+      if (!activeRound) {
+        const msg = 'ยังไม่มีรอบการฝึกงานที่เปิดใช้งาน';
+        toast('warning', msg);
+        return { ok: false, error: msg };
+      }
+
       const studentCheck = requireUuid(payload.studentId, 'นักศึกษา');
       if (!studentCheck.ok) {
         toast('error', 'นัดหมายนิเทศไม่สำเร็จ', studentCheck.error);
-        return;
+        return { ok: false, error: studentCheck.error };
       }
-      const m = getActiveMentorMatch(studentCheck.value);
-      const count = supervisions.filter((s) => s.studentId === studentCheck.value).length;
-      const { error } = await client.from('supervisions').insert({
-        teacher_id: currentUser.id,
-        student_id: studentCheck.value,
-        mentor_id: nullableUuid(m?.mentorId),
-        round_id: activeRound.id,
-        visit_number: count + 1,
-        mode: payload.mode,
-        scheduled_at: payload.scheduledAt,
-        location_or_link: payload.locationOrLink,
-        mentor_notified_at: m ? new Date().toISOString() : null,
-      });
-      if (error) toast('error', 'นัดหมายนิเทศไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'สร้างนัดหมายนิเทศเรียบร้อย');
+
+      const trimmedLoc = payload.locationOrLink.trim();
+      if (!trimmedLoc) {
+        const msg = payload.mode === 'online' ? 'กรุณาระบุลิงก์ห้องประชุมออนไลน์' : 'กรุณาระบุสถานที่เข้าพบนิเทศ';
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
       }
+
+      const parsedDate = new Date(payload.scheduledAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        const msg = 'กรุณาระบุวันและเวลานัดหมายให้ถูกต้อง';
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+      const scheduledIso = parsedDate.toISOString();
+
+      // Strictly verify accepted, active teacher-student match in the same round
+      const activeTeacherMatch = teacherMatches.find(
+        (tm) =>
+          tm.teacherId === currentUser.id &&
+          tm.studentId === studentCheck.value &&
+          tm.roundId === activeRound.id &&
+          tm.status === 'accepted' &&
+          !tm.endedAt
+      );
+      if (!activeTeacherMatch) {
+        const msg = 'ไม่พบการจับคู่ที่ยืนยันแล้วระหว่างคุณกับนักศึกษาที่เลือกในรอบการฝึกงานปัจจุบัน';
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      const effectiveRoundId = activeTeacherMatch.roundId;
+      const activeMentorMatch = mentorMatches.find(
+        (mm) =>
+          mm.studentId === studentCheck.value &&
+          mm.roundId === effectiveRoundId &&
+          mm.status === 'accepted' &&
+          !mm.endedAt
+      );
+
+      const roundVisits = supervisions.filter(
+        (s) => s.studentId === studentCheck.value && s.roundId === effectiveRoundId
+      );
+      const nextVisitNumber =
+        roundVisits.reduce((max, s) => Math.max(max, s.visitNumber || 0), 0) + 1;
+
+      const { data: insertedRow, error } = await client
+        .from('supervisions')
+        .insert({
+          teacher_id: currentUser.id,
+          student_id: studentCheck.value,
+          mentor_id: nullableUuid(activeMentorMatch?.mentorId),
+          round_id: effectiveRoundId,
+          visit_number: nextVisitNumber,
+          mode: payload.mode === 'online' ? 'online' : 'onsite',
+          scheduled_at: scheduledIso,
+          location_or_link: trimmedLoc,
+          mentor_notified_at: activeMentorMatch ? new Date().toISOString() : null,
+        })
+        .select('*')
+        .single();
+
+      if (error) {
+        console.error('[Supervision Insert Error]', {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        });
+        const friendly =
+          error.code === '42501'
+            ? error.message || 'คุณไม่มีสิทธิ์สร้างนัดหมายนิเทศให้นักศึกษารายนี้'
+            : error.message || 'เกิดข้อผิดพลาดในการบันทึกนัดหมายนิเทศ';
+        toast('error', 'นัดหมายนิเทศไม่สำเร็จ', friendly);
+        return { ok: false, error: friendly };
+      }
+
+      if (insertedRow) {
+        const mapped = mapSupervisionRow(insertedRow as Record<string, unknown>);
+        setSupervisions((prev) => [mapped, ...prev.filter((item) => item.id !== mapped.id)]);
+      }
+
+      // Sync latest data (including notifications created by trigger 0025)
+      void refreshAllData();
+      toast(
+        'success',
+        'สร้างนัดหมายนิเทศเรียบร้อย',
+        activeMentorMatch ? 'ส่งการแจ้งเตือนถึงนักศึกษาและพี่เลี้ยงแล้ว' : 'ส่งการแจ้งเตือนถึงนักศึกษาแล้ว (ยังไม่มีพี่เลี้ยงที่จับคู่ในรอบนี้)'
+      );
+      return { ok: true };
     },
-    [activeRound, currentUser, getActiveMentorMatch, refreshAllData, requireClient, supervisions, toast]
+    [
+      activeRound,
+      currentUser,
+      mapSupervisionRow,
+      mentorMatches,
+      refreshAllData,
+      requireClient,
+      supervisions,
+      teacherMatches,
+      toast,
+    ]
+  );
+
+  const rescheduleSupervision = useCallback(
+    async (
+      id: string,
+      payload: { mode: 'onsite' | 'online'; scheduledAt: string; locationOrLink: string }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const client = requireClient();
+      if (!client || !currentUser) {
+        return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนดำเนินการ' };
+      }
+      if (currentUser.role !== 'teacher') {
+        const msg = 'เฉพาะครูนิเทศเท่านั้นที่สามารถปรับเวลานัดหมายได้';
+        toast('error', 'ปรับเวลานัดหมายไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+      const trimmedLoc = payload.locationOrLink.trim();
+      if (!trimmedLoc) {
+        const msg = payload.mode === 'online' ? 'กรุณาระบุลิงก์ห้องประชุมออนไลน์' : 'กรุณาระบุสถานที่เข้าพบนิเทศ';
+        toast('error', 'ปรับเวลานัดหมายไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+      const parsedDate = new Date(payload.scheduledAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        const msg = 'กรุณาระบุวันและเวลาใหม่ให้ถูกต้อง';
+        toast('error', 'ปรับเวลานัดหมายไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      const { data: updatedRow, error } = await client
+        .from('supervisions')
+        .update({
+          mode: payload.mode === 'online' ? 'online' : 'onsite',
+          scheduled_at: parsedDate.toISOString(),
+          location_or_link: trimmedLoc,
+          student_status: 'pending',
+          reschedule_note: null,
+        })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        console.error('[Supervision Reschedule Error]', {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        });
+        const msg = error.message || 'ไม่สามารถปรับเวลานัดหมายได้';
+        toast('error', 'ปรับเวลานัดหมายไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      if (updatedRow) {
+        const mapped = mapSupervisionRow(updatedRow as Record<string, unknown>);
+        setSupervisions((prev) => prev.map((item) => (item.id === mapped.id ? mapped : item)));
+      }
+      void refreshAllData();
+      toast('success', 'อัปเดตเวลานัดหมายนิเทศแล้ว', 'แจ้งเตือนนักศึกษาและพี่เลี้ยงเรียบร้อย');
+      return { ok: true };
+    },
+    [currentUser, mapSupervisionRow, refreshAllData, requireClient, toast]
   );
 
   const respondSupervision = useCallback(
-    async (id: string, status: 'confirmed' | 'reschedule_requested', note?: string) => {
+    async (
+      id: string,
+      status: 'confirmed' | 'reschedule_requested',
+      note?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
-      const { error } = await client
-        .from('supervisions')
-        .update({ student_status: status, reschedule_note: note ?? null })
-        .eq('id', id);
-      if (error) toast('error', 'ตอบรับไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'อัปเดตสถานะการนิเทศแล้ว');
+      if (!client || !currentUser) {
+        return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนตอบรับการนิเทศ' };
       }
+      const trimmedNote = note?.trim() ?? '';
+      if (status === 'reschedule_requested' && !trimmedNote) {
+        const msg = 'กรุณาระบุเวลาที่สะดวกและเหตุผลในการขอเลื่อน';
+        toast('warning', msg);
+        return { ok: false, error: msg };
+      }
+
+      const updatePayload: Record<string, unknown> = { student_status: status };
+      if (status === 'reschedule_requested') {
+        updatePayload.reschedule_note = trimmedNote;
+      }
+
+      const { data: updatedRow, error } = await client
+        .from('supervisions')
+        .update(updatePayload)
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        console.error('[Supervision Respond Error]', {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        });
+        const msg = error.message || 'ไม่สามารถอัปเดตสถานะการนิเทศได้';
+        toast('error', 'ตอบรับไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      if (updatedRow) {
+        const mapped = mapSupervisionRow(updatedRow as Record<string, unknown>);
+        setSupervisions((prev) => prev.map((item) => (item.id === mapped.id ? mapped : item)));
+      }
+      void refreshAllData();
+      toast(
+        'success',
+        status === 'confirmed' ? 'ยืนยันเวลานิเทศเรียบร้อย' : 'ส่งคำขอเปลี่ยนเวลาเรียบร้อยแล้ว'
+      );
+      return { ok: true };
     },
-    [refreshAllData, requireClient, toast]
+    [currentUser, mapSupervisionRow, refreshAllData, requireClient, toast]
   );
 
   const recordSupervisionResult = useCallback(
-    async (id: string, summary: string, strengths: string, recommendations: string, evidenceNames: string[]) => {
+    async (
+      id: string,
+      summary: string,
+      strengths: string,
+      recommendations: string,
+      evidenceFiles: File[] = [],
+      existingEvidence: SupervisionEvidenceItem[] = []
+    ): Promise<{ ok: boolean; error?: string }> => {
       const client = requireClient();
-      if (!client) return;
-      const { error } = await client
-        .from('supervisions')
-        .update({ summary, strengths, recommendations, evidence_files: evidenceNames, completed_at: new Date().toISOString() })
-        .eq('id', id);
-      if (error) toast('error', 'บันทึกผลไม่สำเร็จ', error.message);
-      else {
-        await refreshAllData();
-        toast('success', 'บันทึกผลการนิเทศเรียบร้อย');
+      if (!client || !currentUser) {
+        return { ok: false, error: 'กรุณาเข้าสู่ระบบก่อนบันทึกผลการนิเทศ' };
       }
+      if (currentUser.role !== 'teacher') {
+        const msg = 'เฉพาะครูนิเทศเท่านั้นที่สามารถบันทึกผลการนิเทศได้';
+        toast('error', 'บันทึกผลไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      const trimmedSummary = summary.trim();
+      if (!trimmedSummary) {
+        const msg = 'กรุณากรอกสรุปผลการนิเทศ';
+        toast('warning', msg);
+        return { ok: false, error: msg };
+      }
+
+      const allowedMimes = ['image/jpeg', 'image/png', 'application/pdf'];
+      for (const file of evidenceFiles) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          const msg = `ไฟล์ "${file.name}" มีขนาดเกิน 5 MB`;
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', msg);
+          return { ok: false, error: msg };
+        }
+        if (!allowedMimes.includes(file.type)) {
+          const msg = `ไฟล์ "${file.name}" ไม่ใช่ JPG, PNG หรือ PDF`;
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', msg);
+          return { ok: false, error: msg };
+        }
+      }
+
+      const uploadedItems: SupervisionEvidenceItem[] = [...existingEvidence];
+      for (const file of evidenceFiles) {
+        const ext = (file.name.split('.').pop() || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const objectPath = `${currentUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+        const { error: uploadErr } = await client.storage
+          .from(STORAGE_BUCKETS.supervisionEvidences)
+          .upload(objectPath, file, { contentType: file.type, upsert: false });
+
+        if (uploadErr) {
+          console.error('[Supervision Evidence Upload Error]', {
+            message: uploadErr.message,
+            name: uploadErr.name,
+            fileName: file.name,
+          });
+          const msg = `อัปโหลดไฟล์ "${file.name}" ไม่สำเร็จ: ${uploadErr.message}`;
+          toast('error', 'อัปโหลดหลักฐานไม่สำเร็จ', msg);
+          return { ok: false, error: msg };
+        }
+
+        uploadedItems.push({
+          path: objectPath,
+          name: file.name,
+          mime: file.type,
+          size: file.size,
+        });
+      }
+
+      const { data: updatedRow, error } = await client
+        .from('supervisions')
+        .update({
+          summary: trimmedSummary,
+          strengths: strengths.trim(),
+          recommendations: recommendations.trim(),
+          evidence_files: uploadedItems,
+          completed_at: new Date().toISOString(),
+        })
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (error) {
+        console.error('[Supervision Result Save Error]', {
+          code: error.code,
+          message: error.message,
+          details: error.details,
+          hint: error.hint,
+        });
+        const msg = error.message || 'ไม่สามารถบันทึกผลการนิเทศได้';
+        toast('error', 'บันทึกผลไม่สำเร็จ', msg);
+        return { ok: false, error: msg };
+      }
+
+      if (updatedRow) {
+        const mapped = mapSupervisionRow(updatedRow as Record<string, unknown>);
+        setSupervisions((prev) => prev.map((item) => (item.id === mapped.id ? mapped : item)));
+      }
+      void refreshAllData();
+      toast('success', 'บันทึกผลการนิเทศเรียบร้อย');
+      return { ok: true };
     },
-    [refreshAllData, requireClient, toast]
+    [currentUser, mapSupervisionRow, refreshAllData, requireClient, toast]
+  );
+
+  const getSupervisionEvidenceSignedUrl = useCallback(
+    async (path: string): Promise<{ url: string | null; error?: string }> => {
+      const client = requireClient();
+      if (!client) return { url: null, error: 'ไม่สามารถเชื่อมต่อระบบได้' };
+      const cleanPath = path.trim().replace(/^\/+/, '');
+      if (!cleanPath) return { url: null, error: 'ไม่พบตำแหน่งไฟล์หลักฐาน' };
+
+      const { data, error } = await client.storage
+        .from(STORAGE_BUCKETS.supervisionEvidences)
+        .createSignedUrl(cleanPath, 300);
+
+      if (error || !data?.signedUrl) {
+        console.error('[Supervision Evidence Signed URL Error]', {
+          message: error?.message,
+          name: error?.name,
+        });
+        return {
+          url: null,
+          error: error?.message || 'ไม่สามารถเปิดไฟล์หลักฐานได้ กรุณาลองใหม่อีกครั้ง',
+        };
+      }
+      return { url: data.signedUrl };
+    },
+    [requireClient]
   );
 
   // --- Support Tickets & Granular Admin Permissions Actions ---
@@ -4862,6 +5295,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         announcements,
         confidentialReports,
         supervisions,
+        supervisionsLoadError,
         checklist,
         auditLogs,
         ticketsReady,
@@ -4954,8 +5388,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         adminRespondReport,
         toggleChecklistItem,
         scheduleSupervision,
+        rescheduleSupervision,
         respondSupervision,
         recordSupervisionResult,
+        getSupervisionEvidenceSignedUrl,
         refreshTickets,
         refreshAdminPermissions,
         createTicket,

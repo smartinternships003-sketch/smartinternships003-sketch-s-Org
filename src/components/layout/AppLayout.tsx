@@ -42,7 +42,7 @@ const NAV_ITEMS: NavEntry[] = [
   { to: '/logs', label: 'บันทึกประจำวัน', icon: BookOpen },
   { to: '/tasks', label: 'งานและส่งงาน', icon: ClipboardList },
   { to: '/leave', label: 'การลาฝึกงาน', icon: CalendarOff },
-  { to: '/supervision', label: 'การนิเทศ', icon: MapPin, hideForRoles: ['mentor'] },
+  { to: '/supervision', label: 'การนิเทศ', icon: MapPin },
   { to: '/evaluation', label: 'ประเมินผล', icon: Award },
   { to: '/notifications', label: 'การแจ้งเตือน', icon: Bell },
   { to: '/chat', label: 'แชตและประกาศ', icon: MessageSquare },

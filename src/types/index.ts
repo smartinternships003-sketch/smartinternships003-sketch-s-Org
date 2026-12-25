@@ -651,6 +651,13 @@ export interface SuspiciousMatchItem {
   createdAt: string;
 }
 
+export interface SupervisionEvidenceItem {
+  path?: string;
+  name: string;
+  mime?: string;
+  size?: number;
+}
+
 export interface SupervisionItem {
   id: string;
   teacherId: string;
@@ -668,6 +675,7 @@ export interface SupervisionItem {
   strengths?: string;
   recommendations?: string;
   evidenceNames: string[];
+  evidenceFiles?: SupervisionEvidenceItem[];
   completedAt?: string;
 }
 
